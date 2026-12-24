@@ -105,7 +105,14 @@ def read_live_lock(state_dir: Path, agent_id: str, task_id: str, sub: str = "def
     if not lp.is_file():
         return None
     try:
-        info = json.loads(lp.read_text(encoding="utf-8"))
+        raw = lp.read_text(encoding="utf-8").strip()
+        if not raw:
+            # 刚 O_EXCL 创建、内容尚未刷盘的极短窗口（<2s）不误删
+            if time.time() - lp.stat().st_mtime < 2.0:
+                return {"pid": -1, "initializing": True}
+            lp.unlink(missing_ok=True)
+            return None
+        info = json.loads(raw)
         pid = int(info.get("pid") or 0)
         if _is_watch_until_expired(str(info.get("watch_until") or "")):
             lp.unlink(missing_ok=True)
@@ -182,6 +189,7 @@ def load_state(path: Path, agent_id: str, task_id: str) -> dict[str, Any]:
                 data.setdefault("agent_id", agent_id)
                 data.setdefault("task_id", task_id)
                 data.setdefault("acked_after_id", "")
+                data.setdefault("explicit_acked_after_id", "")
                 data.setdefault("fetched_after_id", "")
                 data.setdefault("last_coordination_rev", -1)
                 data.setdefault("last_poll_at", "")
@@ -197,6 +205,7 @@ def load_state(path: Path, agent_id: str, task_id: str) -> dict[str, Any]:
         "agent_id": agent_id,
         "task_id": task_id,
         "acked_after_id": "",
+        "explicit_acked_after_id": "",
         "fetched_after_id": "",
         "last_coordination_rev": -1,
         "last_poll_at": "",
@@ -319,11 +328,13 @@ def ack_state(
                 break
         if idx >= 0:
             state["acked_after_id"] = ack_id
+            state["explicit_acked_after_id"] = ack_id
             state["pending_events"] = pending[idx + 1 :]
             if not state.get("fetched_after_id"):
                 state["fetched_after_id"] = ack_id
         elif not state.get("fetched_after_id") or state.get("fetched_after_id") == ack_id:
             state["acked_after_id"] = ack_id
+            state["explicit_acked_after_id"] = ack_id
             state["fetched_after_id"] = ack_id
             state["pending_events"] = []
         elif hub is not None:
@@ -332,10 +343,11 @@ def ack_state(
             newer_ids = [str(m.get("id") or "") for m in newer_msgs]
             if ack_id in newer_ids:
                 state["acked_after_id"] = ack_id
+                state["explicit_acked_after_id"] = ack_id
                 state["fetched_after_id"] = ack_id
                 state["pending_events"] = []
             elif ack_id == state.get("acked_after_id"):
-                pass  # 幂等重复确认同一游标
+                state["explicit_acked_after_id"] = ack_id  # 幂等重复确认同一游标
             else:
                 raise ValueError(
                     f"拒绝 --ack-up-to={ack_id}：该消息 ID 无效或早于本地已拉取游标 {state.get('fetched_after_id')}（禁止游标回退）"
@@ -346,6 +358,7 @@ def ack_state(
             )
     elif state.get("fetched_after_id"):
         state["acked_after_id"] = state["fetched_after_id"]
+        state["explicit_acked_after_id"] = state["fetched_after_id"]
         state["pending_events"] = []
     if not state.get("pending_events"):
         state["skipped_buffer"] = []
@@ -512,8 +525,9 @@ def poll_once(
             "skipped_summaries": state.get("skipped_buffer", []),
         }
     hdrs = dict(watch_headers or {})
-    if state.get("acked_after_id") and "X-Watch-Ack-Id" not in hdrs:
-        hdrs["X-Watch-Ack-Id"] = state["acked_after_id"]
+    # 仅上报显式确认过的 explicit_acked_after_id，避免整批自动跳过(waiting_on=[])误刷 Hub 的 last_processed_at
+    if state.get("explicit_acked_after_id") and "X-Watch-Ack-Id" not in hdrs:
+        hdrs["X-Watch-Ack-Id"] = state["explicit_acked_after_id"]
     w = hub.watch_task(task_id, watch_headers=hdrs or None)
     return _evaluate_watch_item(
         hub=hub,
@@ -668,7 +682,8 @@ def main() -> int:
         min_poll = max(5, args.min_poll)
         max_poll = max(min_poll, args.max_poll)
         runtime_sec = max(10, args.max_runtime)
-        deadline = time.monotonic() + runtime_sec
+        deadline_mono = time.monotonic() + runtime_sec
+        deadline_wall = time.time() + runtime_sec
         watch_until_iso = (
             datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=runtime_sec)
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -809,7 +824,8 @@ def main() -> int:
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
                 return 0
 
-            remaining = deadline - time.monotonic()
+            # 同时检查单调时钟与墙上时钟（防 macOS 休眠期间 monotonic 暂停而 watch_until 已过期导致锁失效）
+            remaining = min(deadline_mono - time.monotonic(), deadline_wall - time.time())
             if remaining <= 0:
                 timeout_skipped: list[dict[str, Any]] = []
                 if target_ids:

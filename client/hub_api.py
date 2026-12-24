@@ -18,7 +18,7 @@ from urllib.parse import quote
 
 import httpx
 
-CLIENT_VERSION = "v2.7.2"
+CLIENT_VERSION = "v2.7.3"
 MAX_WORKER_UPLOAD_BYTES = 95 * 1024 * 1024  # 95 MB 预检阈值（Cloudflare Worker 单请求上限 100 MB）
 STREAM_CHUNK_SIZE = 1024 * 1024  # 1 MB
 

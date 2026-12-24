@@ -796,10 +796,10 @@ function renderMemberStates(memberStates, task) {
     }
     const ew = ms.effective_watch_state || "off";
     const ewk = ms.effective_work_state || "idle";
-    const cls = ew === "watching" ? "ms-watching" : (ew === "stale" ? "ms-stale" : (ew === "expired" ? "ms-expired" : ""));
+    const cls = (ew === "watching" || ew === "processing") ? "ms-watching" : (ew === "stale" ? "ms-stale" : (ew === "expired" ? "ms-expired" : ""));
     const watchPart = ew === "watching"
       ? `👁 ${escapeHtml(ms.watch_mode)} ${ms.poll_sec || 0}s`
-      : (ew === "stale" ? `⚠ 监督超时` : (ew === "expired" ? `⏱ 监督到期` : `未监督`));
+      : (ew === "processing" ? `⚙️ 唤醒处理中` : (ew === "stale" ? `⚠ 监督超时` : (ew === "expired" ? `⏱ 监督到期` : `未监督`)));
     const workPart = ewk !== "idle" ? ` · ${escapeHtml(ewk)}` : "";
     const updRel = formatRelative(ms.last_poll_at || ms.updated_at);
     const readBadge = latestMsgId && ms.last_acked_message_id === latestMsgId ? " · ✓已读最新" : "";

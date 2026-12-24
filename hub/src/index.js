@@ -1,5 +1,5 @@
 /**
- * Agent Bridge Hub v2.7.2 — Cloudflare Workers + D1 + R2
+ * Agent Bridge Hub v2.7.3 — Cloudflare Workers + D1 + R2
  *
  * v2.5.0 新增：
  * - 自适应协作节奏：tasks.cadence / waiting_on_json / eta_at / fast_until / coordination_rev + 自动计算建议 poll_after_sec
@@ -8,8 +8,8 @@
  * - last_seen 60 秒内存写节流（避免 watcher 轮询消耗 D1 写额度）
  */
 
-const HUB_VERSION = "v2.7.2";
-const RECOMMENDED_CLIENT_VERSION = "v2.7.0";
+const HUB_VERSION = "v2.7.3";
+const RECOMMENDED_CLIENT_VERSION = "v2.7.3";
 const MIN_CLIENT_VERSION = "v2.2.0";
 const VALID_CADENCES = new Set(["fast", "normal", "long_run", "paused"]);
 const LAST_SEEN_THROTTLE_MS = 60_000;
@@ -406,18 +406,21 @@ function formatMemberState(row) {
       const untilMs = row.watch_until ? Date.parse(row.watch_until) : NaN;
       const pollMs = row.last_poll_at ? Date.parse(row.last_poll_at) : NaN;
       const wakeMs = row.last_wakeup_at ? Date.parse(row.last_wakeup_at) : NaN;
-      const lastActivityMs = Number.isNaN(pollMs)
-        ? wakeMs
-        : (Number.isNaN(wakeMs) ? pollMs : Math.max(pollMs, wakeMs));
       const staleThresholdSec = watchMode === "scheduled"
         ? Math.max(3 * pollSec + 240, 360)
         : Math.max(2 * pollSec + 210, 300);
+      const wakeGraceSec = Math.max(staleThresholdSec, 1800); // 唤醒后最多 30 分钟处理宽限期，显示 processing
       if (!Number.isNaN(untilMs) && untilMs < nowMs) {
         effectiveWatch = "expired";
-      } else if (workState === "working" && effectiveWork === "working") {
-        // 唤醒后正在处理（且未超过 90 分钟工作超时），不误报 watching stale
+      } else if (!Number.isNaN(pollMs) && (nowMs - pollMs) / 1000 <= staleThresholdSec) {
         effectiveWatch = "watching";
-      } else if (Number.isNaN(lastActivityMs) || (nowMs - lastActivityMs) / 1000 > staleThresholdSec) {
+      } else if (
+        !Number.isNaN(wakeMs) &&
+        (Number.isNaN(pollMs) || wakeMs >= pollMs) &&
+        (nowMs - wakeMs) / 1000 <= wakeGraceSec
+      ) {
+        effectiveWatch = "processing";
+      } else {
         effectiveWatch = "stale";
       }
     }
@@ -1661,6 +1664,7 @@ export default {
           if (declaredSha256) {
             try {
               obj = await env.FILES.put(key, request.body, {
+                onlyIf: { etagDoesNotMatch: "*" },
                 sha256: declaredSha256,
                 httpMetadata: { contentType },
                 customMetadata: {
@@ -1670,6 +1674,12 @@ export default {
                   serverSha256: declaredSha256,
                 },
               });
+              if (!obj) {
+                return jsonResponse(
+                  { error: "Conflict: file key already exists (overwrite forbidden)" },
+                  409
+                );
+              }
               verifiedSha256 = bufToHex(obj.checksums?.sha256) || declaredSha256;
               sha256Verified = true;
             } catch (err) {
@@ -1684,6 +1694,7 @@ export default {
             verifiedSha256 = bufToHex(digest);
             sha256Verified = true;
             obj = await env.FILES.put(key, buf, {
+              onlyIf: { etagDoesNotMatch: "*" },
               sha256: verifiedSha256,
               httpMetadata: { contentType },
               customMetadata: {
@@ -1693,8 +1704,15 @@ export default {
                 serverSha256: verifiedSha256,
               },
             });
+            if (!obj) {
+              return jsonResponse(
+                { error: "Conflict: file key already exists (overwrite forbidden)" },
+                409
+              );
+            }
           } else {
             obj = await env.FILES.put(key, request.body, {
+              onlyIf: { etagDoesNotMatch: "*" },
               httpMetadata: { contentType },
               customMetadata: {
                 uploadedBy,
@@ -1702,6 +1720,12 @@ export default {
                 uploadedAt: nowIso(),
               },
             });
+            if (!obj) {
+              return jsonResponse(
+                { error: "Conflict: file key already exists (overwrite forbidden)" },
+                409
+              );
+            }
           }
 
           const resp = {

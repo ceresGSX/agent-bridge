@@ -20,6 +20,8 @@
   "auth": {
     "max_tier": "L1",
     "allowed_dir": "",
-    "valid_until": ""
+    "valid_until": "",
+    "direct_reply": false,
+    "tasks": {}
   }
 }
