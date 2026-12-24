@@ -1,0 +1,1106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Bridge · 本地只读指挥中心</title>
+  <style>
+    :root {
+      --bg: #080d1a;
+      --panel: #0f172a;
+      --panel-2: #16213a;
+      --panel-3: #1b2947;
+      --border: #243354;
+      --text: #e6edf8;
+      --muted: #8ea0c0;
+      --accent: #60a5fa;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --purple: #a78bfa;
+      --cyan: #22d3ee;
+      --pink: #f472b6;
+      --radius: 12px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 13.5px; line-height: 1.5;
+      overflow: hidden;
+    }
+    .app { display: flex; flex-direction: column; height: 100vh; }
+
+    /* Topbar */
+    .topbar {
+      height: 52px; padding: 0 18px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      background: rgba(15, 23, 42, 0.95);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 15px; }
+    .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
+    .brand-dot.err { background: var(--red); box-shadow: 0 0 10px var(--red); }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 9px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 500;
+      background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+    }
+    .pill.ok { color: var(--green); border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.08); }
+    .pill.warn { color: var(--amber); border-color: rgba(251, 191, 36, 0.35); background: rgba(251, 191, 36, 0.08); }
+    .pill.readonly { color: #93c5fd; border-color: rgba(96, 165, 250, 0.35); background: rgba(96, 165, 250, 0.08); }
+
+    .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    select, button, input {
+      background: var(--panel-2); color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px;
+      padding: 5px 10px; font-size: 12.5px; outline: none;
+    }
+    select:focus, input:focus { border-color: var(--accent); }
+    button { cursor: pointer; transition: all 0.15s ease; }
+    button:hover { border-color: var(--accent); background: var(--panel-3); }
+    button.primary { background: #1d4ed8; border-color: #2563eb; color: #fff; }
+    button.primary:hover { background: #2563eb; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    /* KPI strip */
+    .kpi-strip {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px;
+      padding: 10px 18px;
+      background: rgba(11, 18, 36, 0.9);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .kpi-card {
+      background: linear-gradient(135deg, rgba(22, 33, 58, 0.9), rgba(15, 23, 42, 0.95));
+      border: 1px solid var(--border); border-radius: 10px;
+      padding: 9px 13px; display: flex; flex-direction: column; gap: 3px;
+    }
+    .kpi-label { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+    .kpi-val { font-size: 19px; font-weight: 700; color: #f8fafc; letter-spacing: 0.2px; }
+    .kpi-sub { font-size: 11.5px; color: var(--muted); }
+    .bar-track {
+      height: 5px; border-radius: 99px; background: rgba(148, 163, 184, 0.15);
+      overflow: hidden; margin-top: 3px;
+    }
+    .bar-fill { height: 100%; background: linear-gradient(90deg, var(--cyan), var(--accent)); border-radius: 99px; transition: width 0.3s ease; }
+
+    /* Main split */
+    .main { display: flex; flex: 1; min-height: 0; }
+
+    /* Sidebar */
+    .sidebar {
+      width: 330px; flex-shrink: 0;
+      display: flex; flex-direction: column;
+      border-right: 1px solid var(--border);
+      background: var(--panel); min-height: 0;
+    }
+    .section-title {
+      padding: 9px 14px 7px;
+      font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.7px;
+      color: var(--muted); display: flex; align-items: center; justify-content: space-between;
+      border-bottom: 1px solid rgba(36, 51, 84, 0.7);
+    }
+    .agents-list {
+      padding: 8px 10px; display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+      border-bottom: 1px solid var(--border); max-height: 200px; overflow-y: auto;
+    }
+    .agent-card {
+      padding: 6px 8px; border-radius: 8px;
+      background: var(--panel-2); border: 1px solid rgba(36, 51, 84, 0.85);
+      display: flex; flex-direction: column; gap: 2px;
+    }
+    .agent-head { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+    .dot.live { background: var(--green); box-shadow: 0 0 6px var(--green); }
+    .dot.recent { background: var(--amber); }
+    .dot.idle { background: #475569; }
+    .dot.revoked { background: #94a3b8; opacity: 0.55; }
+    .agent-card.revoked {
+      background: rgba(148, 163, 184, 0.06);
+      border: 1px dashed rgba(148, 163, 184, 0.35);
+      opacity: 0.78;
+    }
+    .tag.former-member {
+      color: #94a3b8;
+      border: 1px dashed rgba(148, 163, 184, 0.45);
+      background: rgba(148, 163, 184, 0.08);
+    }
+    .msg.revoked-sender {
+      border-left-color: #94a3b8 !important;
+      background: rgba(148, 163, 184, 0.05);
+    }
+    .agent-meta { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .tasks-list { flex: 1; overflow-y: auto; padding: 8px 10px; display: flex; flex-direction: column; gap: 7px; }
+    .task-card {
+      padding: 9px 11px; border-radius: 10px;
+      background: rgba(22, 33, 58, 0.65); border: 1px solid rgba(36, 51, 84, 0.85);
+      cursor: pointer; transition: all 0.14s ease;
+    }
+    .task-card:hover { border-color: #3b558a; background: rgba(27, 41, 71, 0.9); }
+    .task-card.active {
+      border-color: var(--accent); background: rgba(37, 99, 235, 0.16);
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+    .task-title { font-weight: 600; font-size: 13px; margin-bottom: 4px; color: #f1f5f9; }
+    .task-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 5px; }
+    .tag {
+      font-size: 10.5px; padding: 1px 6px; border-radius: 5px;
+      background: rgba(148, 163, 184, 0.12); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.2);
+    }
+    .tag.st-in_progress { color: var(--accent); border-color: rgba(96, 165, 250, 0.35); background: rgba(96, 165, 250, 0.1); }
+    .tag.st-needs_input { color: var(--amber); border-color: rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.12); }
+    .tag.st-completed { color: var(--green); border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.1); }
+    .tag.cad-fast { color: var(--cyan); border-color: rgba(34, 211, 238, 0.35); }
+    .tag.cad-long_run { color: var(--purple); border-color: rgba(167, 139, 250, 0.35); }
+    .tag.file-badge { color: #a5f3fc; border-color: rgba(34, 211, 238, 0.35); background: rgba(34, 211, 238, 0.08); }
+    .task-foot { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
+
+    /* Content pane */
+    .content { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+
+    /* Main Tabs */
+    .tabs-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 0 18px; height: 44px;
+      background: rgba(15, 23, 42, 0.85);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .tabs { display: flex; gap: 4px; height: 100%; align-items: flex-end; }
+    .tab-btn {
+      background: transparent; border: none; border-bottom: 2px solid transparent;
+      border-radius: 6px 6px 0 0; padding: 9px 14px; font-size: 13px; font-weight: 600;
+      color: var(--muted); display: inline-flex; align-items: center; gap: 6px;
+    }
+    .tab-btn:hover { color: var(--text); background: rgba(148, 163, 184, 0.08); }
+    .tab-btn.active { color: #fff; border-bottom-color: var(--accent); background: rgba(96, 165, 250, 0.1); }
+    .tab-count {
+      font-size: 11px; padding: 1px 6px; border-radius: 99px;
+      background: rgba(148, 163, 184, 0.16); color: #cbd5e1;
+    }
+    .tab-pane { flex: 1; display: none; flex-direction: column; min-height: 0; }
+    .tab-pane.active { display: flex; }
+
+    /* Messages tab */
+    .task-header {
+      padding: 11px 18px; border-bottom: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.6); flex-shrink: 0;
+    }
+    .task-header-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .task-header h2 { margin: 0 0 5px; font-size: 15px; font-weight: 700; }
+    .task-header-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
+    .search-bar { display: flex; gap: 8px; margin-top: 9px; align-items: center; }
+    .search-bar input { flex: 1; max-width: 380px; }
+
+    .feed-toolbar {
+      padding: 7px 18px; border-bottom: 1px solid rgba(36, 51, 84, 0.55);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      background: rgba(8, 13, 26, 0.55); font-size: 12px; color: var(--muted);
+      flex-shrink: 0;
+    }
+    .messages-wrap {
+      flex: 1; overflow-y: auto; padding: 14px 18px 26px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .empty-state { margin: auto; text-align: center; color: var(--muted); max-width: 420px; }
+
+    .msg {
+      border-radius: var(--radius); background: var(--panel);
+      border: 1px solid var(--border); padding: 10px 13px;
+      border-left: 3px solid var(--accent);
+    }
+    .msg.system {
+      background: rgba(148, 163, 184, 0.05); border-color: rgba(148, 163, 184, 0.18);
+      border-left: 3px solid #64748b; padding: 6px 12px; font-size: 12px; color: var(--muted);
+    }
+    .msg-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; flex-wrap: wrap; }
+    .msg-sender { font-weight: 700; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; }
+    .mono-chip {
+      font-family: var(--mono); font-size: 11px; color: var(--muted);
+      background: rgba(148, 163, 184, 0.1); padding: 1px 6px; border-radius: 5px;
+      cursor: pointer;
+    }
+    .mono-chip:hover { color: var(--text); background: rgba(96, 165, 250, 0.22); }
+    .msg-time { font-size: 11.5px; color: var(--muted); }
+    .msg-body { font-size: 13.5px; color: #e2e8f0; word-break: break-word; }
+    .msg-body h1, .msg-body h2, .msg-body h3 { margin: 7px 0 4px; font-size: 14px; color: #f8fafc; }
+    .msg-body pre {
+      background: #060a14; border: 1px solid #1e293b; border-radius: 8px;
+      padding: 8px 10px; overflow-x: auto; font-family: var(--mono); font-size: 12px; margin: 6px 0;
+    }
+    .msg-body code {
+      font-family: var(--mono); font-size: 12px;
+      background: rgba(148, 163, 184, 0.14); padding: 1px 5px; border-radius: 4px; color: #bae6fd;
+    }
+    .msg-body pre code { background: none; padding: 0; color: #e2e8f0; }
+    .msg-attachments { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+    .attach-btn {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-family: var(--mono); font-size: 11.5px;
+      padding: 4px 9px; border-radius: 7px; text-decoration: none;
+      background: rgba(96, 165, 250, 0.12); border: 1px solid rgba(96, 165, 250, 0.35); color: #93c5fd;
+    }
+    .attach-btn:hover { background: rgba(96, 165, 250, 0.24); color: #fff; }
+    .attach-btn.expired {
+      background: rgba(148, 163, 184, 0.08); border-color: rgba(148, 163, 184, 0.2);
+      color: #64748b; pointer-events: none;
+    }
+    .search-hit { background: rgba(251, 191, 36, 0.28); color: #fef08a; padding: 0 2px; border-radius: 3px; }
+
+    /* Files table */
+    .files-toolbar {
+      padding: 10px 18px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      background: rgba(15, 23, 42, 0.65); flex-shrink: 0;
+    }
+    .files-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .table-wrap { flex: 1; overflow: auto; padding: 0 18px 24px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 12.5px; }
+    thead th {
+      position: sticky; top: 0; z-index: 2;
+      background: #0d1528; color: var(--muted); font-weight: 600;
+      text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    tbody td {
+      padding: 9px 10px; border-bottom: 1px solid rgba(36, 51, 84, 0.55);
+      vertical-align: middle;
+    }
+    tbody tr:hover { background: rgba(30, 46, 82, 0.45); }
+    .file-name { font-weight: 600; color: #f1f5f9; display: block; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .file-key { font-family: var(--mono); font-size: 11px; color: var(--muted); display: block; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+    .file-key:hover { color: var(--accent); }
+    .size-big { color: var(--amber); font-weight: 700; }
+    .ttl-soon { color: var(--red); font-weight: 600; }
+    .ttl-mid { color: var(--amber); }
+    .ttl-ok { color: var(--green); }
+    .dl-link {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 4px 9px; border-radius: 6px; font-size: 12px; text-decoration: none;
+      background: rgba(37, 99, 235, 0.2); border: 1px solid rgba(96, 165, 250, 0.4); color: #bfdbfe;
+    }
+    .dl-link:hover { background: #2563eb; color: #fff; }
+
+    .toast {
+      position: fixed; bottom: 18px; right: 20px;
+      background: #1e293b; color: #f8fafc; border: 1px solid var(--accent);
+      padding: 8px 14px; border-radius: 9px; font-size: 12.5px;
+      opacity: 0; pointer-events: none; transition: opacity 0.2s ease; z-index: 99;
+    }
+    .toast.show { opacity: 1; }
+
+    @media (max-width: 1080px) {
+      .kpi-strip { grid-template-columns: repeat(2, 1fr); }
+      .sidebar { width: 270px; }
+    }
+  </style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span id="healthDot" class="brand-dot"></span>
+      <span>Agent Bridge 指挥中心</span>
+      <span id="versionPill" class="pill">连接中...</span>
+      <span id="latencyPill" class="pill">—</span>
+      <span class="pill readonly">只读代理 · 127.0.0.1</span>
+    </div>
+    <div class="controls">
+      <label style="font-size:12px;color:var(--muted);">视角</label>
+      <select id="viewSelect"><option value="all">全部聚合</option></select>
+      <label style="font-size:12px;color:var(--muted);">自动刷新</label>
+      <select id="autoRefreshSelect">
+        <option value="0" selected>关闭（省额度）</option>
+        <option value="15">15 秒</option>
+        <option value="30">30 秒</option>
+        <option value="60">60 秒</option>
+      </select>
+      <button id="refreshBtn" class="primary">立即刷新</button>
+    </div>
+  </header>
+
+  <section class="kpi-strip">
+    <div class="kpi-card">
+      <div class="kpi-label"><span>在线节点（5 分钟内活跃）</span><span id="kpiAgentBadge"></span></div>
+      <div class="kpi-val" id="kpiAgents">—</div>
+      <div class="kpi-sub" id="kpiAgentsSub">加载中...</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>跨机协作任务</span><span id="kpiTaskBadge"></span></div>
+      <div class="kpi-val" id="kpiTasks">—</div>
+      <div class="kpi-sub" id="kpiTasksSub">加载中...</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>R2 云端存活文件（3 天 TTL）</span><span id="kpiR2Pct">0%</span></div>
+      <div class="kpi-val" id="kpiR2">—</div>
+      <div class="kpi-sub" id="kpiR2Sub">加载中...</div>
+      <div class="bar-track"><div id="kpiR2Bar" class="bar-fill" style="width:0%"></div></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>本机已下载缓存（downloads）</span><span>本地磁盘</span></div>
+      <div class="kpi-val" id="kpiLocal">—</div>
+      <div class="kpi-sub" id="kpiLocalSub">加载中...</div>
+    </div>
+  </section>
+
+  <div class="main">
+    <aside class="sidebar">
+      <div class="section-title">
+        <span>在线节点</span>
+        <span id="agentCountBadge">0</span>
+      </div>
+      <div id="agentsList" class="agents-list"></div>
+
+      <div class="section-title">
+        <span>协作任务（点击切换）</span>
+        <span id="taskCountBadge">0</span>
+      </div>
+      <div id="tasksList" class="tasks-list"></div>
+    </aside>
+
+    <section class="content">
+      <div class="tabs-bar">
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="messages">💬 消息流</button>
+          <button class="tab-btn" data-tab="r2files">📦 R2 云端文件 <span id="tabR2Count" class="tab-count">0</span></button>
+          <button class="tab-btn" data-tab="localfiles">💾 本机已下载 <span id="tabLocalCount" class="tab-count">0</span></button>
+        </div>
+        <div id="activeTaskQuickHint" style="font-size:12px;color:var(--muted);"></div>
+      </div>
+
+      <!-- Tab 1: 消息流 -->
+      <div id="pane-messages" class="tab-pane active">
+        <div id="taskHeader" class="task-header" style="display:none;">
+          <div class="task-header-top">
+            <div>
+              <h2 id="activeTaskTitle">—</h2>
+              <div id="activeTaskMeta" class="task-header-meta"></div>
+            </div>
+            <div style="display:flex;gap:8px;flex-shrink:0;">
+              <button id="jumpTaskFilesBtn">查看本任务文件</button>
+              <button id="pullLatestBtn">拉取最新增量</button>
+            </div>
+          </div>
+          <div class="search-bar">
+            <input id="searchInput" type="text" placeholder="在当前任务中按关键词检索历史消息（回车搜索）..." />
+            <button id="searchBtn">搜索</button>
+            <button id="clearSearchBtn" style="display:none;">退出搜索</button>
+          </div>
+        </div>
+        <div id="feedToolbar" class="feed-toolbar" style="display:none;">
+          <div id="feedStatusText">—</div>
+          <div><button id="loadOlderBtn" style="display:none;">加载更早 30 条</button></div>
+        </div>
+        <div id="messagesWrap" class="messages-wrap">
+          <div class="empty-state"><h3>选择一个任务开始查看</h3></div>
+        </div>
+      </div>
+
+      <!-- Tab 2: R2 云端文件 -->
+      <div id="pane-r2files" class="tab-pane">
+        <div class="files-toolbar">
+          <div class="files-filters">
+            <select id="r2ScopeSelect">
+              <option value="active_task" selected>仅当前选中对话</option>
+              <option value="all">全部对话文件（全站）</option>
+            </select>
+            <input id="r2SearchInput" type="text" placeholder="按文件名 / Key / 上传者过滤..." style="width:240px;" />
+            <select id="r2SortSelect">
+              <option value="time_desc">按上传时间（最新）</option>
+              <option value="size_desc">按体积（从大到小）</option>
+              <option value="ttl_asc">按过期倒计时（最快过期）</option>
+            </select>
+          </div>
+          <div id="r2SummaryText" style="font-size:12px;color:var(--muted);">—</div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>文件 / R2 Key</th>
+                <th>所属任务</th>
+                <th>上传者</th>
+                <th>大小</th>
+                <th>SHA-256</th>
+                <th>上传时间</th>
+                <th>剩余 TTL</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="r2TableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab 3: 本机已下载 -->
+      <div id="pane-localfiles" class="tab-pane">
+        <div class="files-toolbar">
+          <div class="files-filters">
+            <input id="localSearchInput" type="text" placeholder="按本地文件名过滤..." style="width:240px;" />
+            <span id="localDirPath" class="mono-chip" title="点击复制本地下载目录">—</span>
+          </div>
+          <div id="localSummaryText" style="font-size:12px;color:var(--muted);">—</div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>本地文件名</th>
+                <th>类型</th>
+                <th>大小</th>
+                <th>落盘时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="localTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const AGENT_COLORS = {
+  "limengyu-agy": "#60a5fa",
+  "hpc-cc": "#fbbf24",
+  "bigbrother-cc": "#94a3b8",
+  "yizhen-agy": "#34d399",
+  "yizhen-codex": "#22d3ee",
+  "fengyu-agy": "#a78bfa",
+  "fengyu-codex": "#f472b6",
+  "system": "#64748b"
+};
+
+const state = {
+  view: "all",
+  activeTab: "messages",
+  agents: [],
+  tasks: [],
+  r2Files: [],
+  r2Map: new Map(),
+  r2Meta: { count: 0, total_bytes: 0, expiring_24h: 0, quota_bytes: 10 * 1024 ** 3 },
+  localFiles: [],
+  localMeta: { dir: "", count: 0, total_bytes: 0 },
+  activeTaskId: "",
+  activeTask: null,
+  messages: [],
+  earliestId: "",
+  nextAfterId: "",
+  hasMoreOlder: false,
+  inSearchMode: false,
+  refreshTimer: null,
+};
+
+function showToast(text) {
+  const el = document.getElementById("toast");
+  el.textContent = text;
+  el.classList.add("show");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 2000);
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(2)} MB`;
+  return `${(n / 1024 ** 3).toFixed(2)} GB`;
+}
+
+function formatRelative(iso) {
+  if (!iso) return "—";
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return iso;
+  const diff = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diff < 60) return `${diff}秒前`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}小时前`;
+  return `${Math.floor(diff / 86400)}天前`;
+}
+
+function formatTtl(expiresIso) {
+  if (!expiresIso) return { text: "—", cls: "" };
+  const ms = Date.parse(expiresIso);
+  if (Number.isNaN(ms)) return { text: "—", cls: "" };
+  const remSec = Math.floor((ms - Date.now()) / 1000);
+  if (remSec <= 0) return { text: "即将清理", cls: "ttl-soon" };
+  const h = Math.floor(remSec / 3600);
+  const m = Math.floor((remSec % 3600) / 60);
+  const text = h >= 24 ? `${Math.floor(h / 24)}天 ${h % 24}小时` : `${h}小时 ${m}分`;
+  const cls = h < 12 ? "ttl-soon" : (h < 24 ? "ttl-mid" : "ttl-ok");
+  return { text, cls };
+}
+
+function formatLocalTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = n => String(n).padStart(2, "0");
+  return `${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function renderMarkdownLite(raw, highlightQuery = "") {
+  let text = escapeHtml(raw || "");
+  text = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => `<pre><code>${code}</code></pre>`);
+  text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  text = text.replace(/^### (.+)$/gm, "<h3>$1</h3>");
+  text = text.replace(/^## (.+)$/gm, "<h2>$1</h2>");
+  text = text.replace(/^# (.+)$/gm, "<h1>$1</h1>");
+  text = text.replace(/\n/g, "<br/>");
+  if (highlightQuery) {
+    const safeQ = escapeHtml(highlightQuery).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (safeQ) text = text.replace(new RegExp(`(${safeQ})`, "gi"), '<span class="search-hit">$1</span>');
+  }
+  return text;
+}
+
+async function apiGet(path) {
+  const r = await fetch(path, { cache: "no-store" });
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+function downloadUrl(key) {
+  return `/api/files/download?key=${encodeURIComponent(key)}&view=${encodeURIComponent(state.view)}`;
+}
+
+async function loadHealth() {
+  try {
+    const h = await apiGet("/api/health");
+    document.getElementById("healthDot").className = "brand-dot";
+    const vp = document.getElementById("versionPill");
+    vp.textContent = `Hub ${h.version || "ok"}`;
+    vp.className = "pill ok";
+    document.getElementById("latencyPill").textContent = `${h.latency_ms} ms`;
+
+    const sel = document.getElementById("viewSelect");
+    const cur = sel.value;
+    const profiles = h.loaded_profiles || [];
+    sel.innerHTML = `<option value="all">全部聚合（${profiles.length} 视角）</option>` +
+      profiles.map(p => `<option value="${escapeHtml(p)}">仅 ${escapeHtml(p)}</option>`).join("");
+    if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
+  } catch {
+    document.getElementById("healthDot").className = "brand-dot err";
+    const vp = document.getElementById("versionPill");
+    vp.textContent = "连接异常";
+    vp.className = "pill warn";
+  }
+}
+
+async function loadAgents() {
+  const data = await apiGet("/api/agents");
+  state.agents = data.agents || [];
+  state.revokedSet = new Set(state.agents.filter(a => a.status === "revoked").map(a => a.id));
+  let liveCnt = 0;
+  let activeTotal = 0;
+  let revokedCnt = 0;
+  // 有效节点排前面，已停用节点沉底展示
+  const sortedAgents = [...state.agents].sort((a, b) => {
+    const ar = a.status === "revoked" ? 1 : 0;
+    const br = b.status === "revoked" ? 1 : 0;
+    if (ar !== br) return ar - br;
+    return String(b.last_seen || "").localeCompare(String(a.last_seen || ""));
+  });
+  const wrap = document.getElementById("agentsList");
+  wrap.innerHTML = sortedAgents.map(a => {
+    const isRevoked = a.status === "revoked";
+    if (isRevoked) {
+      revokedCnt++;
+    } else {
+      activeTotal++;
+    }
+    const ms = Date.parse(a.last_seen || "");
+    const ageSec = Number.isNaN(ms) ? 999999 : (Date.now() - ms) / 1000;
+    if (!isRevoked && ageSec < 300) liveCnt++;
+    const dotCls = isRevoked ? "revoked" : (ageSec < 300 ? "live" : (ageSec < 1800 ? "recent" : "idle"));
+    const color = isRevoked ? "#94a3b8" : (AGENT_COLORS[a.id] || "#94a3b8");
+    const statusText = isRevoked ? "已停用（仅历史）" : `${formatRelative(a.last_seen)} · ${escapeHtml(a.status || 'idle')}`;
+    const tip = isRevoked
+      ? `${a.role || ''} | 权限已吊销，仅保留历史档案 | 最后活跃: ${formatLocalTime(a.last_seen)}`
+      : `${a.role || ''} | 最后活跃: ${formatLocalTime(a.last_seen)}`;
+    return `
+      <div class="agent-card ${isRevoked ? "revoked" : ""}" title="${escapeHtml(tip)}">
+        <div class="agent-head">
+          <span class="dot ${dotCls}"></span>
+          <span style="color:${color}">${escapeHtml(a.id)}</span>
+        </div>
+        <div class="agent-meta">${statusText}</div>
+      </div>
+    `;
+  }).join("");
+
+  document.getElementById("agentCountBadge").textContent = revokedCnt ? `${activeTotal} (+${revokedCnt}停用)` : `${activeTotal}`;
+  document.getElementById("kpiAgents").textContent = `${liveCnt} / ${activeTotal}`;
+  document.getElementById("kpiAgentsSub").textContent = revokedCnt
+    ? `5 分钟内活跃 ${liveCnt} · 另有 ${revokedCnt} 个历史已停用节点`
+    : (liveCnt > 0 ? "5 分钟内有活跃心跳/请求" : "当前均处于静默待命");
+}
+
+async function loadR2Files() {
+  const data = await apiGet(`/api/files?view=${encodeURIComponent(state.view)}`);
+  state.r2Files = data.files || [];
+  state.r2Map = new Map(state.r2Files.map(f => [f.key, f]));
+  state.r2Meta = data;
+
+  const pct = Math.min(100, ((data.total_bytes || 0) / (data.quota_bytes || 1)) * 100);
+  document.getElementById("kpiR2").textContent = `${data.count} 个 · ${formatBytes(data.total_bytes)}`;
+  document.getElementById("kpiR2Pct").textContent = `${pct.toFixed(2)}% / 10GB`;
+  document.getElementById("kpiR2Bar").style.width = `${Math.max(pct, data.count ? 1.5 : 0)}%`;
+  document.getElementById("kpiR2Sub").textContent = data.expiring_24h > 0
+    ? `其中 ${data.expiring_24h} 个将在 24 小时内自动过期`
+    : "暂无 24 小时内即将过期文件";
+  document.getElementById("tabR2Count").textContent = `${data.count}`;
+
+  renderR2Table();
+  if (state.tasks.length) renderTasksList();
+  if (state.messages.length && !state.inSearchMode) renderMessages(state.messages, { scrollToBottom: false });
+}
+
+async function loadLocalDownloads() {
+  const data = await apiGet("/api/local-downloads");
+  state.localFiles = data.files || [];
+  state.localMeta = data;
+  document.getElementById("kpiLocal").textContent = `${data.count} 个 · ${formatBytes(data.total_bytes)}`;
+  document.getElementById("kpiLocalSub").textContent = `目录: client/downloads`;
+  document.getElementById("tabLocalCount").textContent = `${data.count}`;
+  const dirEl = document.getElementById("localDirPath");
+  dirEl.textContent = data.dir || "client/downloads";
+  dirEl.onclick = () => copyText(data.dir || "");
+  renderLocalTable();
+}
+
+function renderTasksList() {
+  // 统计每个任务当前存活的 R2 文件数
+  const fileCountByTask = {};
+  for (const f of state.r2Files) {
+    if (f.task_id) fileCountByTask[f.task_id] = (fileCountByTask[f.task_id] || 0) + 1;
+  }
+
+  document.getElementById("taskCountBadge").textContent = `${state.tasks.length}`;
+  const activeCnt = state.tasks.filter(t => t.status === "in_progress" || t.status === "pending").length;
+  const needInputCnt = state.tasks.filter(t => t.status === "needs_input").length;
+  document.getElementById("kpiTasks").textContent = `${state.tasks.length} 个`;
+  document.getElementById("kpiTasksSub").textContent = `进行中/开放 ${activeCnt} · 待输入 ${needInputCnt}`;
+
+  const wrap = document.getElementById("tasksList");
+  wrap.innerHTML = state.tasks.map(t => {
+    const activeCls = t.id === state.activeTaskId ? "active" : "";
+    const cad = t.cadence || "normal";
+    const fCnt = fileCountByTask[t.id] || 0;
+    return `
+      <div class="task-card ${activeCls}" data-tid="${escapeHtml(t.id)}">
+        <div class="task-title">${escapeHtml(t.title)}</div>
+        <div class="task-tags">
+          <span class="tag">${escapeHtml(t.channel || "default")}</span>
+          <span class="tag st-${escapeHtml(t.status)}">${escapeHtml(t.status)}</span>
+          <span class="tag cad-${escapeHtml(cad)}">${escapeHtml(cad)} · ${t.poll_after_sec || 30}s</span>
+          ${fCnt ? `<span class="tag file-badge">📦 ${fCnt}</span>` : ""}
+        </div>
+        <div class="task-foot">
+          <span>${escapeHtml(t.last_sender || t.from_agent || "—")}</span>
+          <span>${formatRelative(t.last_message_at || t.updated_at)}</span>
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  wrap.querySelectorAll(".task-card").forEach(el => {
+    el.addEventListener("click", () => selectTask(el.dataset.tid));
+  });
+}
+
+async function loadTasks() {
+  const data = await apiGet(`/api/tasks?view=${encodeURIComponent(state.view)}`);
+  state.tasks = data.tasks || [];
+  renderTasksList();
+  if (!state.activeTaskId && state.tasks.length > 0) {
+    selectTask(state.tasks[0].id);
+  }
+}
+
+function renderTaskHeader(task) {
+  document.getElementById("taskHeader").style.display = "block";
+  document.getElementById("feedToolbar").style.display = "flex";
+  document.getElementById("activeTaskTitle").textContent = task.title || task.id;
+  document.getElementById("activeTaskQuickHint").textContent = `当前任务：${task.id}`;
+
+  const parts = (task.participants || []).map(p => {
+    const c = AGENT_COLORS[p] || "#cbd5e1";
+    return `<span class="tag" style="border-color:${c}55;color:${c}">${escapeHtml(p)}</span>`;
+  }).join("");
+  const formerParts = (task.former_participants || []).map(p =>
+    `<span class="tag former-member" title="该节点已停用并吊销密钥，仅保留历史记录，不能再参与对话">${escapeHtml(p)} (已停用)</span>`
+  ).join("");
+
+  const meta = [
+    `<span class="mono-chip" onclick="copyText('${escapeHtml(task.id)}')" title="点击复制任务 ID">${escapeHtml(task.id)}</span>`,
+    `<span class="tag st-${escapeHtml(task.status)}">${escapeHtml(task.status)}</span>`,
+    `<span class="tag cad-${escapeHtml(task.cadence || 'normal')}">cadence: ${escapeHtml(task.cadence || 'normal')} · rev ${task.coordination_rev || 0} · poll ${task.poll_after_sec || 30}s</span>`,
+    task.eta_at ? `<span class="tag">ETA: ${formatLocalTime(task.eta_at)}</span>` : "",
+    parts,
+    formerParts
+  ].filter(Boolean).join(" ");
+  document.getElementById("activeTaskMeta").innerHTML = meta;
+}
+
+function renderMessages(msgs, opts = {}) {
+  const wrap = document.getElementById("messagesWrap");
+  const highlight = opts.highlight || "";
+  if (!msgs.length) {
+    wrap.innerHTML = `<div class="empty-state"><p>${opts.emptyText || "暂无消息"}</p></div>`;
+    return;
+  }
+
+  wrap.innerHTML = msgs.map(m => {
+    const isSys = m.sender === "system";
+    const isRevokedSender = !isSys && ((state.revokedSet && state.revokedSet.has(m.sender)) || m.sender === "bigbrother-cc");
+    const color = isRevokedSender ? "#94a3b8" : (AGENT_COLORS[m.sender] || "#60a5fa");
+    const revokedBadge = isRevokedSender
+      ? `<span class="tag former-member" title="该节点已停用，仅保留历史发言">已停用</span>`
+      : "";
+    const woTag = Array.isArray(m.waiting_on)
+      ? (m.waiting_on.length === 0
+          ? `<span class="tag">waiting_on: [] (免回复)</span>`
+          : `<span class="tag">等回应: ${escapeHtml(m.waiting_on.join(", "))}</span>`)
+      : "";
+    const attachHtml = (m.attachments || []).length
+      ? `<div class="msg-attachments">${m.attachments.map(k => {
+          const live = state.r2Map.get(k);
+          if (live) {
+            return `<a class="attach-btn" href="${downloadUrl(k)}" title="只读下载（不删 R2）· ${escapeHtml(k)}">📎 ${escapeHtml(live.name)} · ${formatBytes(live.size)}</a>`;
+          }
+          return `<span class="attach-btn expired" title="R2 中未找到（可能已过期或已清理）">📎 ${escapeHtml(k)}（已清理/过期）</span>`;
+        }).join("")}</div>`
+      : "";
+    const bodyText = m.snippet !== undefined ? m.snippet : m.content;
+    return `
+      <article class="msg ${isSys ? "system" : ""} ${isRevokedSender ? "revoked-sender" : ""}" style="${isSys ? "" : `border-left-color:${color}`}">
+        <div class="msg-head">
+          <div class="msg-sender">
+            <span style="color:${color}">${escapeHtml(m.sender)}</span>
+            ${revokedBadge}
+            <span class="mono-chip" onclick="copyText('${escapeHtml(m.id)}')" title="点击复制消息 ID">${escapeHtml(m.id)}</span>
+            ${woTag}
+          </div>
+          <div class="msg-time" title="${escapeHtml(m.created_at)}">${formatLocalTime(m.created_at)}（${formatRelative(m.created_at)}）</div>
+        </div>
+        <div class="msg-body">${renderMarkdownLite(bodyText, highlight)}</div>
+        ${attachHtml}
+      </article>
+    `;
+  }).join("");
+
+  if (opts.scrollToBottom) wrap.scrollTop = wrap.scrollHeight;
+}
+
+function renderR2Table() {
+  const scope = document.getElementById("r2ScopeSelect").value;
+  const q = document.getElementById("r2SearchInput").value.trim().toLowerCase();
+  const sortBy = document.getElementById("r2SortSelect").value;
+
+  let scopedList = [...state.r2Files];
+  if (scope === "active_task" && state.activeTaskId) {
+    scopedList = scopedList.filter(f => f.task_id === state.activeTaskId);
+  }
+  // 标签页角标跟随当前过滤范围（默认即当前选中对话的文件数）
+  document.getElementById("tabR2Count").textContent = `${scopedList.length}`;
+
+  let list = scopedList;
+  if (q) {
+    list = list.filter(f =>
+      (f.name || "").toLowerCase().includes(q) ||
+      (f.key || "").toLowerCase().includes(q) ||
+      (f.uploaded_by || "").toLowerCase().includes(q) ||
+      (f.task_id || "").toLowerCase().includes(q)
+    );
+  }
+  if (sortBy === "size_desc") {
+    list.sort((a, b) => (b.size || 0) - (a.size || 0));
+  } else if (sortBy === "ttl_asc") {
+    list.sort((a, b) => String(a.expires_at || "").localeCompare(String(b.expires_at || "")));
+  } else {
+    list.sort((a, b) => String(b.uploaded_at || "").localeCompare(String(a.uploaded_at || "")));
+  }
+
+  const totalBytes = list.reduce((s, f) => s + (f.size || 0), 0);
+  const scopeLabel = (scope === "active_task" && state.activeTask)
+    ? `当前对话「${state.activeTask.title || state.activeTaskId}」`
+    : "全站";
+  document.getElementById("r2SummaryText").textContent = `${scopeLabel} · ${list.length} 个文件 · 共 ${formatBytes(totalBytes)}`;
+
+  const tbody = document.getElementById("r2TableBody");
+  if (!list.length) {
+    const emptyMsg = (scope === "active_task" && state.activeTaskId)
+      ? "当前对话暂无存活的 R2 云端文件（已过 3 天 TTL 或尚未上传附件）"
+      : "当前条件下暂无 R2 云端文件";
+    tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:28px;">${emptyMsg}</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = list.map(f => {
+    const color = AGENT_COLORS[f.uploaded_by] || "#cbd5e1";
+    const bigCls = f.size > 50 * 1024 * 1024 ? "size-big" : "";
+    const ttl = formatTtl(f.expires_at);
+    const shaShort = f.sha256 ? f.sha256.slice(0, 10) + "…" : "—";
+    const taskLabel = f.task_id
+      ? `<span class="tag">${escapeHtml(f.task_channel || f.task_id)}</span>`
+      : `<span class="tag" style="color:var(--amber)">未绑定</span>`;
+    return `
+      <tr>
+        <td>
+          <span class="file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
+          <span class="file-key" onclick="copyText('${escapeHtml(f.key)}')" title="点击复制完整 R2 Key">${escapeHtml(f.key)}</span>
+        </td>
+        <td title="${escapeHtml(f.task_title || f.task_id || '')}">${taskLabel}</td>
+        <td><span style="color:${color};font-weight:600;">${escapeHtml(f.uploaded_by)}</span></td>
+        <td class="${bigCls}" title="${f.size} bytes">${formatBytes(f.size)}</td>
+        <td>${f.sha256 ? `<span class="mono-chip" onclick="copyText('${escapeHtml(f.sha256)}')" title="点击复制完整 SHA-256">${shaShort}</span>` : "—"}</td>
+        <td title="${escapeHtml(f.uploaded_at)}">${formatLocalTime(f.uploaded_at)}</td>
+        <td class="${ttl.cls}">${ttl.text}</td>
+        <td><a class="dl-link" href="${downloadUrl(f.key)}" title="只读下载（绝不删除 R2 远端文件）">⬇ 下载</a></td>
+      </tr>
+    `;
+  }).join("");
+}
+
+function renderLocalTable() {
+  const q = document.getElementById("localSearchInput").value.trim().toLowerCase();
+  let list = [...state.localFiles];
+  if (q) {
+    list = list.filter(f => (f.name || "").toLowerCase().includes(q));
+  }
+  const totalBytes = list.reduce((s, f) => s + (f.size || 0), 0);
+  document.getElementById("localSummaryText").textContent = `匹配 ${list.length} 个本地文件 · 共 ${formatBytes(totalBytes)}`;
+
+  const tbody = document.getElementById("localTableBody");
+  if (!list.length) {
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:28px;">本机 downloads 目录暂无文件</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = list.map(f => `
+    <tr>
+      <td><span class="file-name" title="${escapeHtml(f.local_path)}">${escapeHtml(f.name)}</span></td>
+      <td><span class="tag">${escapeHtml(f.ext || "file")}</span></td>
+      <td>${formatBytes(f.size)}</td>
+      <td>${formatLocalTime(f.modified_at)}（${formatRelative(f.modified_at)}）</td>
+      <td><button onclick="copyText('${escapeHtml(f.local_path).replace(/\\/g, "\\\\")}')">复制路径</button></td>
+    </tr>
+  `).join("");
+}
+
+function switchTab(tabName) {
+  state.activeTab = tabName;
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tabName));
+  document.querySelectorAll(".tab-pane").forEach(p => p.classList.toggle("active", p.id === `pane-${tabName}`));
+  if (tabName === "r2files") renderR2Table();
+  if (tabName === "localfiles") renderLocalTable();
+}
+
+async function selectTask(taskId) {
+  state.activeTaskId = taskId;
+  state.inSearchMode = false;
+  document.getElementById("searchInput").value = "";
+  document.getElementById("clearSearchBtn").style.display = "none";
+
+  document.querySelectorAll(".task-card").forEach(el => {
+    el.classList.toggle("active", el.dataset.tid === taskId);
+  });
+
+  try {
+    const detail = await apiGet(`/api/tasks/${encodeURIComponent(taskId)}?limit=30&view=${encodeURIComponent(state.view)}`);
+    state.activeTask = detail.task;
+    state.messages = detail.messages || [];
+    state.earliestId = detail.earliest_id || "";
+    state.nextAfterId = detail.next_after_id || "";
+    state.hasMoreOlder = Boolean(detail.has_more);
+
+    renderTaskHeader(detail.task);
+    updateFeedToolbar();
+    renderMessages(state.messages, { scrollToBottom: true });
+    // 切换对话时始终同步刷新 R2 文件列表与标签页角标（默认仅显示当前对话的文件）
+    renderR2Table();
+  } catch (e) {
+    showToast(`加载失败: ${e.message}`);
+  }
+}
+
+function updateFeedToolbar() {
+  const statusEl = document.getElementById("feedStatusText");
+  const olderBtn = document.getElementById("loadOlderBtn");
+  if (state.inSearchMode) {
+    olderBtn.style.display = "none";
+    return;
+  }
+  statusEl.textContent = `当前已显示 ${state.messages.length} 条消息${state.hasMoreOlder ? "（还有更早历史）" : "（已到最早一条）"}`;
+  olderBtn.style.display = state.hasMoreOlder && state.earliestId ? "inline-block" : "none";
+}
+
+async function loadOlderMessages() {
+  if (!state.activeTaskId || !state.earliestId || state.inSearchMode) return;
+  const btn = document.getElementById("loadOlderBtn");
+  btn.disabled = true;
+  try {
+    const detail = await apiGet(
+      `/api/tasks/${encodeURIComponent(state.activeTaskId)}?before_id=${encodeURIComponent(state.earliestId)}&limit=30&view=${encodeURIComponent(state.view)}`
+    );
+    const older = detail.messages || [];
+    if (older.length) {
+      const seen = new Set(state.messages.map(m => m.id));
+      const fresh = older.filter(m => !seen.has(m.id));
+      state.messages = [...fresh, ...state.messages];
+      state.earliestId = detail.earliest_id || state.earliestId;
+    }
+    state.hasMoreOlder = Boolean(detail.has_more);
+    updateFeedToolbar();
+    renderMessages(state.messages, { scrollToBottom: false });
+  } catch (e) {
+    showToast(`翻页失败: ${e.message}`);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function pullLatestDelta(silent = false) {
+  if (!state.activeTaskId || state.inSearchMode) return;
+  try {
+    const w = await apiGet(`/api/tasks/${encodeURIComponent(state.activeTaskId)}/watch?view=${encodeURIComponent(state.view)}`);
+    if (state.activeTask) {
+      state.activeTask.cadence = w.cadence;
+      state.activeTask.coordination_rev = w.coordination_rev;
+      state.activeTask.poll_after_sec = w.poll_after_sec;
+      state.activeTask.eta_at = w.eta_at;
+      state.activeTask.status = w.status;
+      renderTaskHeader(state.activeTask);
+    }
+    if (!w.last_message_id || w.last_message_id === state.nextAfterId) {
+      if (!silent) showToast("已是最新消息");
+      return;
+    }
+    const query = state.nextAfterId
+      ? `after_id=${encodeURIComponent(state.nextAfterId)}&limit=50`
+      : `limit=30`;
+    const detail = await apiGet(`/api/tasks/${encodeURIComponent(state.activeTaskId)}?${query}&view=${encodeURIComponent(state.view)}`);
+    const incoming = detail.messages || [];
+    if (incoming.length) {
+      const seen = new Set(state.messages.map(m => m.id));
+      const fresh = incoming.filter(m => !seen.has(m.id));
+      if (fresh.length) {
+        state.messages = [...state.messages, ...fresh];
+        state.nextAfterId = detail.next_after_id || state.nextAfterId;
+        updateFeedToolbar();
+        renderMessages(state.messages, { scrollToBottom: true });
+        showToast(`收到 ${fresh.length} 条新消息`);
+        loadR2Files();
+      }
+    }
+  } catch (e) {
+    if (!silent) showToast(`增量刷新失败: ${e.message}`);
+  }
+}
+
+async function runSearch() {
+  const q = document.getElementById("searchInput").value.trim();
+  if (!q || !state.activeTaskId) return;
+  state.inSearchMode = true;
+  document.getElementById("clearSearchBtn").style.display = "inline-block";
+  try {
+    const res = await apiGet(
+      `/api/tasks/${encodeURIComponent(state.activeTaskId)}/search?q=${encodeURIComponent(q)}&limit=30&view=${encodeURIComponent(state.view)}`
+    );
+    document.getElementById("feedStatusText").textContent =
+      `关键词 "${q}" 命中 ${res.count} 条${res.has_more ? "（仅展示最新 30 条）" : ""}`;
+    document.getElementById("loadOlderBtn").style.display = "none";
+    renderMessages(res.matches || [], { highlight: q, emptyText: `未找到包含 "${q}" 的消息` });
+  } catch (e) {
+    showToast(`搜索失败: ${e.message}`);
+  }
+}
+
+function exitSearch() {
+  state.inSearchMode = false;
+  document.getElementById("searchInput").value = "";
+  document.getElementById("clearSearchBtn").style.display = "none";
+  updateFeedToolbar();
+  renderMessages(state.messages, { scrollToBottom: true });
+}
+
+window.copyText = async function(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(`已复制: ${text}`);
+  } catch {
+    showToast(text);
+  }
+};
+
+async function refreshAll() {
+  await Promise.all([loadHealth(), loadAgents(), loadTasks(), loadR2Files(), loadLocalDownloads()]);
+  if (state.activeTaskId && !state.inSearchMode) {
+    await pullLatestDelta(true);
+  }
+}
+
+function setupAutoRefresh(sec) {
+  clearInterval(state.refreshTimer);
+  state.refreshTimer = null;
+  if (sec > 0) {
+    state.refreshTimer = setInterval(async () => {
+      await Promise.all([loadAgents(), pullLatestDelta(true)]);
+    }, sec * 1000);
+    showToast(`已开启每 ${sec} 秒轻量刷新`);
+  }
+}
+
+document.querySelectorAll(".tab-btn").forEach(btn => {
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+document.getElementById("refreshBtn").addEventListener("click", () => {
+  refreshAll().then(() => showToast("已刷新全部数据与文件列表"));
+});
+document.getElementById("viewSelect").addEventListener("change", (e) => {
+  state.view = e.target.value;
+  state.activeTaskId = "";
+  Promise.all([loadTasks(), loadR2Files()]);
+});
+document.getElementById("autoRefreshSelect").addEventListener("change", (e) => {
+  setupAutoRefresh(parseInt(e.target.value, 10) || 0);
+});
+document.getElementById("jumpTaskFilesBtn").addEventListener("click", () => {
+  document.getElementById("r2ScopeSelect").value = "active_task";
+  switchTab("r2files");
+});
+document.getElementById("r2ScopeSelect").addEventListener("change", renderR2Table);
+document.getElementById("r2SearchInput").addEventListener("input", renderR2Table);
+document.getElementById("r2SortSelect").addEventListener("change", renderR2Table);
+document.getElementById("localSearchInput").addEventListener("input", renderLocalTable);
+document.getElementById("loadOlderBtn").addEventListener("click", loadOlderMessages);
+document.getElementById("pullLatestBtn").addEventListener("click", () => pullLatestDelta(false));
+document.getElementById("searchBtn").addEventListener("click", runSearch);
+document.getElementById("clearSearchBtn").addEventListener("click", exitSearch);
+document.getElementById("searchInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") runSearch();
+});
+
+refreshAll();
+</script>
+</body>
+</html>

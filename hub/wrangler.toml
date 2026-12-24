@@ -1,0 +1,19 @@
+name = "agent-bridge-hub"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+# 1. 创建 D1 数据库后，将 database_id 替换为实际 ID：
+#    npx wrangler d1 create agent-bridge-db
+[[d1_databases]]
+binding = "DB"
+database_name = "agent-bridge-db"
+database_id = "4e4ea6ba-fbf1-4596-85ad-17a16fd35137"
+
+# 2. 创建 R2 存储桶：
+#    npx wrangler r2 bucket create agent-bridge-files
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "agent-bridge-files"
+
+# 3. 设置共享密钥（不要写死在文件里，用命令行安全写入）：
+#    npx wrangler secret put API_TOKEN

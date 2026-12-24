@@ -1,0 +1,20 @@
+{
+  "hub_url": "https://agent-bridge.yourdomain.com",
+  "api_token": "REPLACE_WITH_YOUR_SECRET_API_TOKEN",
+  "agent_id": "agy-cn",
+  "agent_name": "Antigravity (China)",
+  "agent_role": "Coordinator & Frontend",
+  "capabilities": "UI, architecture, coordination, git merge",
+  "workspace_dir": "C:/path/to/your/git-repo",
+  "downloads_dir": "./downloads",
+  "poll_interval_sec": 30,
+  "runner": {
+    "cli_type": "claude",
+    "claude_extra_args": ["--permission-mode", "acceptEdits"],
+    "codex_extra_args": [],
+    "custom_command": [],
+    "auto_git_sync": true,
+    "auto_git_push": true,
+    "task_timeout_sec": 1800
+  }
+}

@@ -1,0 +1,13 @@
+node_modules/
+.wrangler/
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.zip
+client/config.json
+client/config.*.json
+!client/config.example.json
+client/downloads/
+client/.watch_state/
+.agent-bridge-files/
