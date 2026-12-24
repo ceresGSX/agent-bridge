@@ -1,5 +1,5 @@
 /**
- * Agent Bridge Hub v2.7.0 — Cloudflare Workers + D1 + R2
+ * Agent Bridge Hub v2.7.1 — Cloudflare Workers + D1 + R2
  *
  * v2.5.0 新增：
  * - 自适应协作节奏：tasks.cadence / waiting_on_json / eta_at / fast_until / coordination_rev + 自动计算建议 poll_after_sec
@@ -8,7 +8,7 @@
  * - last_seen 60 秒内存写节流（避免 watcher 轮询消耗 D1 写额度）
  */
 
-const HUB_VERSION = "v2.7.0";
+const HUB_VERSION = "v2.7.1";
 const RECOMMENDED_CLIENT_VERSION = "v2.7.0";
 const MIN_CLIENT_VERSION = "v2.2.0";
 const VALID_CADENCES = new Set(["fast", "normal", "long_run", "paused"]);
@@ -1454,24 +1454,29 @@ export default {
           if (boundAgentId) {
             const reqWorkState = VALID_WORK_STATES.has(body.work_state) ? body.work_state : null;
             const reqNote = body.member_note !== undefined ? String(body.member_note || "").trim().slice(0, 120) : null;
+            const reqAckId = typeof body.last_acked_message_id === "string" ? body.last_acked_message_id.trim().slice(0, 64) : "";
             const clientVer = (request.headers.get("X-Client-Version") || "").trim().slice(0, 32);
-            const statePromise = env.DB.prepare(
-              `INSERT INTO task_member_states
-                (task_id, agent_id, work_state, work_updated_at, last_processed_at, last_acked_message_id, client_version, note, updated_at)
-               VALUES (?, ?, COALESCE(?, 'idle'), CASE WHEN ? IS NOT NULL THEN ? ELSE '' END, ?, ?, ?, COALESCE(?, ''), ?)
-               ON CONFLICT(task_id, agent_id) DO UPDATE SET
-                 work_state = COALESCE(?, task_member_states.work_state),
-                 work_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE task_member_states.work_updated_at END,
-                 last_processed_at = excluded.last_processed_at,
-                 last_acked_message_id = excluded.last_acked_message_id,
-                 client_version = CASE WHEN excluded.client_version != '' THEN excluded.client_version ELSE task_member_states.client_version END,
-                 note = COALESCE(?, task_member_states.note),
-                 updated_at = excluded.updated_at`
-            ).bind(
-              taskId, boundAgentId, reqWorkState, reqWorkState, now, now, msgId, clientVer, reqNote, now,
-              reqWorkState, reqWorkState, now, reqNote
-            ).run().catch(() => {});
-            if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(statePromise);
+            // v2.7.1 修复：发帖仅证明发过回复，绝不自动覆盖 last_acked_message_id / last_processed_at（仅显式传入时才更新）
+            if (reqWorkState !== null || reqNote !== null || reqAckId) {
+              const ackProcessedAt = reqAckId ? now : "";
+              const statePromise = env.DB.prepare(
+                `INSERT INTO task_member_states
+                  (task_id, agent_id, work_state, work_updated_at, last_processed_at, last_acked_message_id, client_version, note, updated_at)
+                 VALUES (?, ?, COALESCE(?, 'idle'), CASE WHEN ? IS NOT NULL THEN ? ELSE '' END, ?, ?, ?, COALESCE(?, ''), ?)
+                 ON CONFLICT(task_id, agent_id) DO UPDATE SET
+                   work_state = COALESCE(?, task_member_states.work_state),
+                   work_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE task_member_states.work_updated_at END,
+                   last_processed_at = CASE WHEN excluded.last_acked_message_id != '' THEN excluded.last_processed_at ELSE task_member_states.last_processed_at END,
+                   last_acked_message_id = CASE WHEN excluded.last_acked_message_id != '' THEN excluded.last_acked_message_id ELSE task_member_states.last_acked_message_id END,
+                   client_version = CASE WHEN excluded.client_version != '' THEN excluded.client_version ELSE task_member_states.client_version END,
+                   note = COALESCE(?, task_member_states.note),
+                   updated_at = excluded.updated_at`
+              ).bind(
+                taskId, boundAgentId, reqWorkState, reqWorkState, now, ackProcessedAt, reqAckId, clientVer, reqNote, now,
+                reqWorkState, reqWorkState, now, reqNote
+              ).run().catch(() => {});
+              if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(statePromise);
+            }
           }
           const respMsg = { id: msgId, task_id: taskId, sender, content, attachments, created_at: now };
           if (clientMessageId) respMsg.client_message_id = clientMessageId;
