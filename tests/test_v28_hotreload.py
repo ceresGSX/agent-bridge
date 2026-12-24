@@ -595,6 +595,81 @@ def main() -> int:
                 "t-hot",
             )
             assert_true(len(st_chk.get("pending_events") or []) >= 1, "Case 7d: pending_events preserved on invalid ack")
+            # Invalid output must NOT have been persisted into inflight_reply.json, so a fixed retry succeeds!
+            stub_recover = (
+                "import json, sys; "
+                "out = {'should_reply': False, 'reply': '', 'waiting_on': [], 'ack_up_to': 'msg-for-codex-badack'}; "
+                "open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(out))"
+            )
+            p_rec = subprocess.run(
+                [
+                    sys.executable,
+                    str(tclient / "codex_watch_runner.py"),
+                    "--client-dir",
+                    str(tclient),
+                    "--config",
+                    str(cfg_path),
+                    "--task-id",
+                    "t-hot",
+                    "--min-poll",
+                    "5",
+                    "--wake-all",
+                    "--once",
+                    "--codex-cmd-json",
+                    json.dumps([sys.executable, "-c", stub_recover, "{output_file}"]),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            assert_eq(p_rec.returncode, 0, "Case 7d2: batch recovers cleanly after prior invalid ack (not stuck by inflight_reply.json)")
+
+            # 7d3: SIGTERM during slow codex exec aborts generation and posts ZERO messages
+            with mock_state.lock:
+                before_sig_posts = len(mock_state.messages)
+                mock_state.messages.append(
+                    {
+                        "id": "msg-for-codex-sigterm",
+                        "task_id": "t-hot",
+                        "sender": "hpc-cc",
+                        "content": "slow generation to be aborted",
+                        "waiting_on": ["tester-agy"],
+                        "created_at": "2026-12-24T10:03:45Z",
+                    }
+                )
+            stub_slow = (
+                "import json, sys, time; time.sleep(6); "
+                "out = {'should_reply': True, 'reply': 'should never post', 'waiting_on': [], 'ack_up_to': 'msg-for-codex-sigterm'}; "
+                "open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(out))"
+            )
+            p_sig = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(tclient / "codex_watch_runner.py"),
+                    "--client-dir",
+                    str(tclient),
+                    "--config",
+                    str(cfg_path),
+                    "--task-id",
+                    "t-hot",
+                    "--min-poll",
+                    "5",
+                    "--wake-all",
+                    "--once",
+                    "--codex-cmd-json",
+                    json.dumps([sys.executable, "-c", stub_slow, "{output_file}"]),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            time.sleep(2.5)  # allow wake + enter slow codex exec
+            p_sig.terminate()
+            rc_sig = p_sig.wait(timeout=8)
+            assert_true(rc_sig != 0, "Case 7d3: SIGTERM during codex exec exits non-zero")
+            with mock_state.lock:
+                assert_eq(len(mock_state.messages), before_sig_posts + 1, "Case 7d3: zero reply posted when aborted mid-generation")
             # Clear pending_events for next test
             subprocess.run(
                 [
@@ -607,7 +682,7 @@ def main() -> int:
                     "--task-id",
                     "t-hot",
                     "--ack",
-                    "msg-for-codex-badack",
+                    "msg-for-codex-sigterm",
                 ],
                 capture_output=True,
                 text=True,

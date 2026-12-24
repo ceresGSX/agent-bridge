@@ -191,12 +191,38 @@ def _deterministic_client_msg_id(agent_id: str, task_id: str, batch_anchor_id: s
     return f"{agent_id}-codex-{batch_anchor_id}-{h}"
 
 
+def _load_retry_counts(state_dir: Path, agent_id: str, task_id: str) -> dict[str, int]:
+    p = _draft_file_path(state_dir, agent_id, task_id, "codex_retries")
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): int(v) for k, v in data.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_retry_counts(state_dir: Path, agent_id: str, task_id: str, counts: dict[str, int]) -> None:
+    p = _draft_file_path(state_dir, agent_id, task_id, "codex_retries")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    # 仅保留最近 50 个批次键，避免无限增长
+    trimmed = dict(list(counts.items())[-50:])
+    tmp = p.with_suffix(f".tmp.{uuid.uuid4().hex[:6]}")
+    tmp.write_text(json.dumps(trimmed, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, p)
+
+
 def _run_codex_once(
     codex_bin: str,
     schema_path: Path,
     prompt: str,
     timeout_sec: int = 300,
     custom_cmd: list[str] | None = None,
+    job_guard: Any = None,
+    is_stopping: Any = None,
+    set_child: Any = None,
 ) -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as tmp:
         out_file = Path(tmp) / "codex_out.json"
@@ -215,19 +241,57 @@ def _run_codex_once(
                 str(out_file),
                 "-",
             ]
-        # 在隔离空工作目录下执行，避免无意读取当前仓库或凭据文件
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=tmp,
-            input=prompt,
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_sec,
-            check=False,
         )
+        if job_guard is not None:
+            job_guard.assign(proc)
+        if set_child is not None:
+            set_child(proc)
+        try:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.write(prompt)
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            deadline = time.monotonic() + timeout_sec
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    break
+                if is_stopping is not None and is_stopping():
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
+                    raise InterruptedError("stopped during codex exec")
+                if time.monotonic() > deadline:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                    raise TimeoutError(f"codex exec 超时 ({timeout_sec}s)")
+                time.sleep(0.1)
+            stdout, stderr = proc.communicate()
+        finally:
+            if set_child is not None:
+                set_child(None)
+
         if proc.returncode != 0:
-            raise RuntimeError(f"codex exec 失败 (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:400]}")
-        raw = out_file.read_text(encoding="utf-8").strip() if out_file.is_file() else proc.stdout.strip()
+            raise RuntimeError(f"codex exec 失败 (rc={proc.returncode}): {(stderr or stdout).strip()[:400]}")
+        raw = out_file.read_text(encoding="utf-8").strip() if out_file.is_file() else stdout.strip()
         data = json.loads(raw)
         if not isinstance(data, dict) or "ack_up_to" not in data or "should_reply" not in data:
             raise ValueError(f"Codex 返回结构不符合 schema: {raw[:300]}")
@@ -336,8 +400,12 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
 
-    batch_failures: dict[str, int] = {}
+    batch_failures = _load_retry_counts(state_dir, agent_id, args.task_id)
     max_retries = max(1, int(args.max_retries))
+
+    def _set_active_child(p: subprocess.Popen | None) -> None:
+        nonlocal active_child
+        active_child = p
 
     try:
         while not stopping:
@@ -445,16 +513,37 @@ def main() -> int:
                 batch_ids = [str(m.get("id") or "") for m in msgs if str(m.get("id") or "")]
                 batch_key = batch_ids[-1] if batch_ids else str(wake_payload.get("suggested_ack_id") or "")
 
-                # 发帖前若已有上次崩溃落盘的同批次草稿，直接复用（保证幂等不重跑模型、不改措辞）
+                # 若持久化计数显示该批次此前已达失败上限（例如 launchd 重启 runner），直接拦截退出，绝不再烧额度
+                if batch_key and batch_failures.get(batch_key, 0) >= max_retries:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "event": "codex_retry_exhausted",
+                                "task_id": args.task_id,
+                                "batch_key": batch_key,
+                                "attempts": batch_failures[batch_key],
+                                "detail": "持久化失败计数已达上限，拒绝重启后继续调用模型",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    return 3
+
+                # 发帖前若已有上次崩溃落盘的同批次合法草稿，先重新校验 ack_up_to 有效才复用，无效直接清理
                 inflight_path = _draft_file_path(state_dir, agent_id, args.task_id, "inflight_reply")
                 result: dict[str, Any] | None = None
                 if inflight_path.is_file():
                     try:
                         saved = json.loads(inflight_path.read_text(encoding="utf-8"))
-                        if isinstance(saved, dict) and saved.get("batch_key") == batch_key:
-                            result = saved.get("result")
+                        cand = saved.get("result") if isinstance(saved, dict) and saved.get("batch_key") == batch_key else None
+                        cand_ack = str((cand or {}).get("ack_up_to") or "").strip() if isinstance(cand, dict) else ""
+                        if isinstance(cand, dict) and cand_ack and (not batch_ids or cand_ack in batch_ids):
+                            result = cand
+                        else:
+                            inflight_path.unlink(missing_ok=True)
                     except Exception:
-                        pass
+                        inflight_path.unlink(missing_ok=True)
 
                 if result is None:
                     tier, eff_dir, eff_until, _, direct_reply = mcp_core._resolve_local_auth(
@@ -470,7 +559,16 @@ def main() -> int:
                         prompt=prompt,
                         timeout_sec=args.codex_timeout,
                         custom_cmd=custom_cmd,
+                        job_guard=job_guard,
+                        is_stopping=lambda: stopping,
+                        set_child=_set_active_child,
                     )
+                    # 先校验 ack_up_to 合法性再落盘 inflight_reply.json，绝不把错误输出持久化卡死后续重试
+                    raw_ack_pre = str(result.get("ack_up_to") or "").strip()
+                    if not raw_ack_pre or (batch_ids and raw_ack_pre not in batch_ids):
+                        raise ValueError(
+                            f"模型返回的 ack_up_to={raw_ack_pre!r} 不在本次唤醒批次 {batch_ids!r} 内，已保留 pending_events 拒绝盲目跳过"
+                        )
                     inflight_path.parent.mkdir(parents=True, exist_ok=True)
                     tmp_inf = inflight_path.with_suffix(f".tmp.{uuid.uuid4().hex[:6]}")
                     tmp_inf.write_text(
@@ -479,13 +577,13 @@ def main() -> int:
                     )
                     os.replace(tmp_inf, inflight_path)
 
-                # 严格校验模型输出的 ack_up_to 必须属于本次唤醒批次（绝不盲目跳到批次末尾）
-                raw_ack = str(result.get("ack_up_to") or "").strip()
-                if not raw_ack or (batch_ids and raw_ack not in batch_ids):
-                    raise ValueError(
-                        f"模型返回的 ack_up_to={raw_ack!r} 不在本次唤醒批次 {batch_ids!r} 内，已保留 pending_events 拒绝盲目跳过"
-                    )
-                ack_id = raw_ack
+                if stopping:
+                    return stop_code
+
+                ack_id = str(result.get("ack_up_to") or "").strip()
+                if not ack_id or (batch_ids and ack_id not in batch_ids):
+                    inflight_path.unlink(missing_ok=True)
+                    raise ValueError(f"无效 ack_up_to={ack_id!r}")
 
                 # 发帖前重新读取 config.json，硬校验 auth.direct_reply（防止生成期间机主撤销权限）
                 fresh_cfg = hub_api.load_config(cfg_path)
@@ -535,7 +633,9 @@ def main() -> int:
                     ack_id=ack_id,
                 )
                 inflight_path.unlink(missing_ok=True)
-                batch_failures.pop(batch_key, None)
+                if batch_key in batch_failures:
+                    batch_failures.pop(batch_key, None)
+                    _save_retry_counts(state_dir, agent_id, args.task_id, batch_failures)
 
                 summary = {
                     "ok": True,
@@ -550,9 +650,13 @@ def main() -> int:
                 print(json.dumps(summary, ensure_ascii=False))
                 if args.once:
                     return 0
+            except InterruptedError:
+                return stop_code
             except Exception as exc:
                 fails = batch_failures.get(batch_key or "_unknown", 0) + 1
-                batch_failures[batch_key or "_unknown"] = fails
+                if batch_key:
+                    batch_failures[batch_key] = fails
+                    _save_retry_counts(state_dir, agent_id, args.task_id, batch_failures)
                 print(
                     f"[codex_watch_runner] batch {batch_key} error ({fails}/{max_retries}): {exc}",
                     file=sys.stderr,
