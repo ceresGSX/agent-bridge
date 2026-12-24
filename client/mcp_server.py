@@ -498,7 +498,7 @@ def main() -> None:
     rt, _ = _runtime_mgr.acquire(_config_path)
     try:
         try:
-            rt.hub.register_agent(status="idle")
+            rt.hub.heartbeat(status="idle")
         except Exception as exc:
             print(f"[agent-bridge] 警告: 初始心跳上报失败 ({exc})，将继续启动 MCP 服务", file=sys.stderr)
     finally:

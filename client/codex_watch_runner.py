@@ -260,6 +260,9 @@ def _run_codex_once(
                     proc.stdin.close()
                 except Exception:
                     pass
+                finally:
+                    # Python 3.12 下关闭 stdin 后须置 None，否则后续 proc.communicate() 会报 ValueError: flush of closed file
+                    proc.stdin = None
             deadline = time.monotonic() + timeout_sec
             while True:
                 rc = proc.poll()
