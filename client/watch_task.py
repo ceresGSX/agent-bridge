@@ -79,17 +79,37 @@ def state_file_path(state_dir: Path, agent_id: str, task_id: str, sub: str = "de
 
 
 def lock_file_path(state_dir: Path, agent_id: str, task_id: str, sub: str = "default") -> Path:
-    return state_file_path(state_dir, agent_id, task_id, sub).with_suffix(".lock")
+    """按 (agent_id, task_id) 统一加锁，不区分 subscription，防止不同订阅名重复监视同一任务。"""
+    safe_agent = re.sub(r"[^A-Za-z0-9_.-]", "_", agent_id)
+    safe_task = re.sub(r"[^A-Za-z0-9_.-]", "_", task_id)
+    return state_dir / safe_agent / f"{safe_task}.lock"
+
+
+def _is_watch_until_expired(watch_until: str) -> bool:
+    s = (watch_until or "").strip()
+    if not s:
+        return False
+    try:
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        # 留 60s 宽限期，过期则判定旧锁已失效（防止 OS 复用 PID 造成僵尸锁常驻）
+        return dt + datetime.timedelta(seconds=60) < datetime.datetime.now(datetime.timezone.utc)
+    except Exception:
+        return False
 
 
 def read_live_lock(state_dir: Path, agent_id: str, task_id: str, sub: str = "default") -> dict[str, Any] | None:
     """检查该 (agent_id, task_id) 是否已有存活的本地 watcher 进程。"""
-    lp = lock_file_path(state_dir, agent_id, task_id, sub)
+    lp = lock_file_path(state_dir, agent_id, task_id)
     if not lp.is_file():
         return None
     try:
         info = json.loads(lp.read_text(encoding="utf-8"))
         pid = int(info.get("pid") or 0)
+        if _is_watch_until_expired(str(info.get("watch_until") or "")):
+            lp.unlink(missing_ok=True)
+            return None
         if pid == os.getpid() or is_pid_alive(pid):
             return info
         # 僵尸锁自动清理
@@ -108,28 +128,42 @@ def acquire_task_lock(
     watch_until: str,
     poll_sec: int,
 ) -> tuple[bool, dict[str, Any] | None]:
-    existing = read_live_lock(state_dir, agent_id, task_id, sub)
+    existing = read_live_lock(state_dir, agent_id, task_id)
     if existing and int(existing.get("pid") or 0) != os.getpid():
         return False, existing
-    lp = lock_file_path(state_dir, agent_id, task_id, sub)
+    lp = lock_file_path(state_dir, agent_id, task_id)
     lp.parent.mkdir(parents=True, exist_ok=True)
     info = {
         "pid": os.getpid(),
         "agent_id": agent_id,
         "task_id": task_id,
+        "subscription": sub,
         "watcher_id": watcher_id,
         "started_at": now_utc_iso(),
         "watch_until": watch_until,
         "poll_sec": poll_sec,
     }
-    tmp = lp.with_suffix(f".tmp.{uuid.uuid4().hex[:6]}")
-    tmp.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, lp)
-    return True, info
+    payload = json.dumps(info, ensure_ascii=False, indent=2).encode("utf-8")
+    # 使用 O_CREAT | O_EXCL 原子抢锁，避免并发启动竞态
+    for attempt in range(2):
+        try:
+            fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            return True, info
+        except FileExistsError:
+            cur = read_live_lock(state_dir, agent_id, task_id)
+            if cur and int(cur.get("pid") or 0) != os.getpid():
+                return False, cur
+            # 本进程重入或刚清理完僵尸锁，重试一次
+            lp.unlink(missing_ok=True)
+    return False, read_live_lock(state_dir, agent_id, task_id)
 
 
 def release_task_lock(state_dir: Path, agent_id: str, task_id: str, sub: str, watcher_id: str) -> None:
-    lp = lock_file_path(state_dir, agent_id, task_id, sub)
+    lp = lock_file_path(state_dir, agent_id, task_id)
     if not lp.is_file():
         return
     try:
@@ -267,12 +301,16 @@ def fetch_all_since_cursor(
     return all_msgs, cursor
 
 
-def ack_state(state_path: Path, agent_id: str, task_id: str, ack_id: str = "") -> dict[str, Any]:
+def ack_state(
+    state_path: Path,
+    agent_id: str,
+    task_id: str,
+    ack_id: str = "",
+    hub: HubClient | None = None,
+) -> dict[str, Any]:
     state = load_state(state_path, agent_id, task_id)
     now = now_utc_iso()
     if ack_id:
-        state["acked_after_id"] = ack_id
-        # 仅移除 ack_id 之前或等于 ack_id 的 pending_events，防止误吞之后新到的消息
         pending = state.get("pending_events") or []
         idx = -1
         for i, m in enumerate(pending):
@@ -280,11 +318,32 @@ def ack_state(state_path: Path, agent_id: str, task_id: str, ack_id: str = "") -
                 idx = i
                 break
         if idx >= 0:
+            state["acked_after_id"] = ack_id
             state["pending_events"] = pending[idx + 1 :]
+            if not state.get("fetched_after_id"):
+                state["fetched_after_id"] = ack_id
         elif not state.get("fetched_after_id") or state.get("fetched_after_id") == ack_id:
-            state["pending_events"] = []
-        if not state.get("fetched_after_id"):
+            state["acked_after_id"] = ack_id
             state["fetched_after_id"] = ack_id
+            state["pending_events"] = []
+        elif hub is not None:
+            # 确认 ID 不在本地 pending_events 中：向 Hub 验证其是否严格晚于当前 fetched_after_id（防无效 ID 与游标回退，同时避免通过 MCP 先读到更新消息后反复重放）
+            newer_msgs, _ = fetch_all_since_cursor(hub, task_id, state.get("fetched_after_id") or "")
+            newer_ids = [str(m.get("id") or "") for m in newer_msgs]
+            if ack_id in newer_ids:
+                state["acked_after_id"] = ack_id
+                state["fetched_after_id"] = ack_id
+                state["pending_events"] = []
+            elif ack_id == state.get("acked_after_id"):
+                pass  # 幂等重复确认同一游标
+            else:
+                raise ValueError(
+                    f"拒绝 --ack-up-to={ack_id}：该消息 ID 无效或早于本地已拉取游标 {state.get('fetched_after_id')}（禁止游标回退）"
+                )
+        else:
+            raise ValueError(
+                f"拒绝 --ack-up-to={ack_id}：本地 pending_events 中不存在该 ID 且无法联网校验顺序"
+            )
     elif state.get("fetched_after_id"):
         state["acked_after_id"] = state["fetched_after_id"]
         state["pending_events"] = []
@@ -535,20 +594,21 @@ def _ack_targets(
     task_ids: list[str] | None,
     sub: str,
     explicit_ack_id: str = "",
+    hub: HubClient | None = None,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     if task_ids:
         for tid in task_ids:
             p = state_file_path(state_dir, agent_id, tid, sub)
             aid = explicit_ack_id if len(task_ids) == 1 else ""
-            results.append(ack_state(p, agent_id, tid, aid))
+            results.append(ack_state(p, agent_id, tid, aid, hub=hub))
     else:
         agent_dir = state_dir / re.sub(r"[^A-Za-z0-9_.-]", "_", agent_id)
         if agent_dir.is_dir():
             suffix = f".{re.sub(r'[^A-Za-z0-9_.-]', '_', sub)}.json"
             for f in sorted(agent_dir.glob(f"*{suffix}")):
                 tid = f.name[: -len(suffix)]
-                results.append(ack_state(f, agent_id, tid, ""))
+                results.append(ack_state(f, agent_id, tid, "", hub=hub))
     return results
 
 
@@ -569,7 +629,7 @@ def main() -> int:
     parser.add_argument("--min-poll", type=int, default=10, help="Local hard floor for poll_after_sec (default 10s)")
     parser.add_argument("--max-poll", type=int, default=600, help="Local hard ceiling for poll_after_sec (default 600s)")
     parser.add_argument("--max-runtime", type=int, default=3600, help="Max runtime in seconds before clean exit (default 3600s)")
-    parser.add_argument("--max-errors", type=int, default=5, help="Consecutive transient errors before waking session (default 5)")
+    parser.add_argument("--max-errors", type=int, default=10, help="Consecutive transient errors before waking session (default 10)")
     parser.add_argument("--once", action="store_true", help="Poll once and print JSON status")
     parser.add_argument("--ack", nargs="?", const="__LATEST__", default=None, help="Acknowledge processed cursor and exit")
     parser.add_argument("--ack-up-to", default="", help="Explicitly acknowledge up to this message_id before watching")
@@ -595,15 +655,15 @@ def main() -> int:
     try:
         if args.ack is not None:
             ack_id = "" if args.ack == "__LATEST__" else args.ack
-            acked = _ack_targets(state_dir, hub.agent_id, target_ids, args.subscription, ack_id)
+            acked = _ack_targets(state_dir, hub.agent_id, target_ids, args.subscription, ack_id, hub=hub)
             out = acked[0] if len(acked) == 1 else {"ok": True, "event": "acked_multi", "results": acked}
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0
 
         if args.ack_up_to:
-            _ack_targets(state_dir, hub.agent_id, target_ids, args.subscription, args.ack_up_to)
+            _ack_targets(state_dir, hub.agent_id, target_ids, args.subscription, args.ack_up_to, hub=hub)
         elif args.ack_and_watch:
-            _ack_targets(state_dir, hub.agent_id, target_ids, args.subscription, "")
+            _ack_targets(state_dir, hub.agent_id, target_ids, args.subscription, "", hub=hub)
 
         min_poll = max(5, args.min_poll)
         max_poll = max(min_poll, args.max_poll)
@@ -708,7 +768,8 @@ def main() -> int:
                     )
                     return 3
                 print(f"[watch_task] transient HTTP {code} ({consecutive_errors}/{max_errors}): {exc}", file=sys.stderr)
-                sleep_sec = clamp(30, min_poll, max_poll)
+                backoff_sec = min(30 * (2 ** min(consecutive_errors - 1, 2)), 120)
+                sleep_sec = clamp(backoff_sec, min_poll, max_poll)
                 should_wake = False
                 payload = {"event": "error", "detail": str(exc)}
             except Exception as exc:
@@ -728,7 +789,8 @@ def main() -> int:
                     )
                     return 3
                 print(f"[watch_task] transient error ({consecutive_errors}/{max_errors}): {exc}", file=sys.stderr)
-                sleep_sec = clamp(30, min_poll, max_poll)
+                backoff_sec = min(30 * (2 ** min(consecutive_errors - 1, 2)), 120)
+                sleep_sec = clamp(backoff_sec, min_poll, max_poll)
                 should_wake = False
                 payload = {"event": "error", "detail": str(exc)}
 
@@ -749,6 +811,11 @@ def main() -> int:
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                timeout_skipped: list[dict[str, Any]] = []
+                if target_ids:
+                    for tid in target_ids:
+                        st = load_state(state_file_path(state_dir, hub.agent_id, tid, args.subscription), hub.agent_id, tid)
+                        timeout_skipped.extend(st.get("skipped_buffer") or [])
                 print(
                     json.dumps(
                         {
@@ -756,6 +823,7 @@ def main() -> int:
                             "agent_id": hub.agent_id,
                             "task_ids": target_ids or ["ALL_ACTIVE"],
                             "max_runtime_sec": runtime_sec,
+                            "skipped_summaries": timeout_skipped[-20:],
                         },
                         ensure_ascii=False,
                         indent=2,

@@ -10,11 +10,16 @@
   "poll_interval_sec": 30,
   "runner": {
     "cli_type": "claude",
-    "claude_extra_args": ["--permission-mode", "acceptEdits"],
+    "claude_extra_args": ["--permission-mode", "plan"],
     "codex_extra_args": [],
     "custom_command": [],
     "auto_git_sync": true,
-    "auto_git_push": true,
+    "auto_git_push": false,
     "task_timeout_sec": 1800
+  },
+  "auth": {
+    "max_tier": "L1",
+    "allowed_dir": "",
+    "valid_until": ""
   }
 }

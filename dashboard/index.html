@@ -527,7 +527,8 @@ function escapeHtml(str) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function formatBytes(bytes) {
@@ -766,7 +767,7 @@ function renderTaskHeader(task) {
   ).join("");
 
   const meta = [
-    `<span class="mono-chip" onclick="copyText('${escapeHtml(task.id)}')" title="点击复制任务 ID">${escapeHtml(task.id)}</span>`,
+    `<span class="mono-chip" data-copy-text="${escapeHtml(task.id)}" title="点击复制任务 ID">${escapeHtml(task.id)}</span>`,
     `<span class="tag st-${escapeHtml(task.status)}">${escapeHtml(task.status)}</span>`,
     `<span class="tag cad-${escapeHtml(task.cadence || 'normal')}">cadence: ${escapeHtml(task.cadence || 'normal')} · rev ${task.coordination_rev || 0} · poll ${task.poll_after_sec || 30}s</span>`,
     task.eta_at ? `<span class="tag">ETA: ${formatLocalTime(task.eta_at)}</span>` : "",
@@ -850,7 +851,7 @@ function renderMessages(msgs, opts = {}) {
           <div class="msg-sender">
             <span style="color:${color}">${escapeHtml(m.sender)}</span>
             ${revokedBadge}
-            <span class="mono-chip" onclick="copyText('${escapeHtml(m.id)}')" title="点击复制消息 ID">${escapeHtml(m.id)}</span>
+            <span class="mono-chip" data-copy-text="${escapeHtml(m.id)}" title="点击复制消息 ID">${escapeHtml(m.id)}</span>
             ${woTag}
           </div>
           <div class="msg-time" title="${escapeHtml(m.created_at)}">${formatLocalTime(m.created_at)}（${formatRelative(m.created_at)}）</div>
@@ -920,12 +921,12 @@ function renderR2Table() {
       <tr>
         <td>
           <span class="file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
-          <span class="file-key" onclick="copyText('${escapeHtml(f.key)}')" title="点击复制完整 R2 Key">${escapeHtml(f.key)}</span>
+          <span class="file-key" data-copy-text="${escapeHtml(f.key)}" title="点击复制完整 R2 Key">${escapeHtml(f.key)}</span>
         </td>
         <td title="${escapeHtml(f.task_title || f.task_id || '')}">${taskLabel}</td>
         <td><span style="color:${color};font-weight:600;">${escapeHtml(f.uploaded_by)}</span></td>
         <td class="${bigCls}" title="${f.size} bytes">${formatBytes(f.size)}</td>
-        <td>${f.sha256 ? `<span class="mono-chip" onclick="copyText('${escapeHtml(f.sha256)}')" title="点击复制完整 SHA-256">${shaShort}</span>` : "—"}</td>
+        <td>${f.sha256 ? `<span class="mono-chip" data-copy-text="${escapeHtml(f.sha256)}" title="点击复制完整 SHA-256">${shaShort}</span>` : "—"}</td>
         <td title="${escapeHtml(f.uploaded_at)}">${formatLocalTime(f.uploaded_at)}</td>
         <td class="${ttl.cls}">${ttl.text}</td>
         <td><a class="dl-link" href="${downloadUrl(f.key)}" title="只读下载（绝不删除 R2 远端文件）">⬇ 下载</a></td>
@@ -954,7 +955,7 @@ function renderLocalTable() {
       <td><span class="tag">${escapeHtml(f.ext || "file")}</span></td>
       <td>${formatBytes(f.size)}</td>
       <td>${formatLocalTime(f.modified_at)}（${formatRelative(f.modified_at)}）</td>
-      <td><button onclick="copyText('${escapeHtml(f.local_path).replace(/\\/g, "\\\\")}')">复制路径</button></td>
+      <td><button data-copy-text="${escapeHtml(f.local_path)}">复制路径</button></td>
     </tr>
   `).join("");
 }
@@ -1107,6 +1108,13 @@ window.copyText = async function(text) {
     showToast(text);
   }
 };
+
+document.addEventListener("click", (e) => {
+  const target = e.target && e.target.closest ? e.target.closest("[data-copy-text]") : null;
+  if (target) {
+    copyText(target.getAttribute("data-copy-text") || "");
+  }
+});
 
 async function refreshAll() {
   await Promise.all([loadHealth(), loadAgents(), loadTasks(), loadR2Files(), loadLocalDownloads()]);

@@ -18,7 +18,7 @@ from urllib.parse import quote
 
 import httpx
 
-CLIENT_VERSION = "v2.7.0"
+CLIENT_VERSION = "v2.7.2"
 MAX_WORKER_UPLOAD_BYTES = 95 * 1024 * 1024  # 95 MB 预检阈值（Cloudflare Worker 单请求上限 100 MB）
 STREAM_CHUNK_SIZE = 1024 * 1024  # 1 MB
 
@@ -402,6 +402,7 @@ class HubClient:
         fast_until: str | None = None,
         work_state: str | None = None,
         member_note: str | None = None,
+        last_acked_message_id: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "sender": self.agent_id,
@@ -432,6 +433,8 @@ class HubClient:
             payload["work_state"] = work_state
         if member_note is not None:
             payload["member_note"] = member_note
+        if last_acked_message_id:
+            payload["last_acked_message_id"] = last_acked_message_id
         r = self._client.post(
             f"/api/tasks/{quote(task_id, safe='')}/messages", json=payload
         )

@@ -1,5 +1,5 @@
 /**
- * Agent Bridge Hub v2.7.1 — Cloudflare Workers + D1 + R2
+ * Agent Bridge Hub v2.7.2 — Cloudflare Workers + D1 + R2
  *
  * v2.5.0 新增：
  * - 自适应协作节奏：tasks.cadence / waiting_on_json / eta_at / fast_until / coordination_rev + 自动计算建议 poll_after_sec
@@ -8,7 +8,7 @@
  * - last_seen 60 秒内存写节流（避免 watcher 轮询消耗 D1 写额度）
  */
 
-const HUB_VERSION = "v2.7.1";
+const HUB_VERSION = "v2.7.2";
 const RECOMMENDED_CLIENT_VERSION = "v2.7.0";
 const MIN_CLIENT_VERSION = "v2.2.0";
 const VALID_CADENCES = new Set(["fast", "normal", "long_run", "paused"]);
@@ -390,6 +390,14 @@ function formatMemberState(row) {
   const pollSec = Number(row.poll_sec || 0);
   const workState = VALID_WORK_STATES.has(row.work_state) ? row.work_state : "idle";
 
+  let effectiveWork = workState;
+  if (workState === "working" && row.work_updated_at) {
+    const wMs = Date.parse(row.work_updated_at);
+    if (!Number.isNaN(wMs) && (nowMs - wMs) / 1000 > 5400) {
+      effectiveWork = "stale";
+    }
+  }
+
   let effectiveWatch = watchState;
   if (watchState === "watching") {
     if (watchMode === "manual") {
@@ -397,22 +405,21 @@ function formatMemberState(row) {
     } else {
       const untilMs = row.watch_until ? Date.parse(row.watch_until) : NaN;
       const pollMs = row.last_poll_at ? Date.parse(row.last_poll_at) : NaN;
+      const wakeMs = row.last_wakeup_at ? Date.parse(row.last_wakeup_at) : NaN;
+      const lastActivityMs = Number.isNaN(pollMs)
+        ? wakeMs
+        : (Number.isNaN(wakeMs) ? pollMs : Math.max(pollMs, wakeMs));
       const staleThresholdSec = watchMode === "scheduled"
         ? Math.max(3 * pollSec + 240, 360)
         : Math.max(2 * pollSec + 210, 300);
       if (!Number.isNaN(untilMs) && untilMs < nowMs) {
         effectiveWatch = "expired";
-      } else if (Number.isNaN(pollMs) || (nowMs - pollMs) / 1000 > staleThresholdSec) {
+      } else if (workState === "working" && effectiveWork === "working") {
+        // 唤醒后正在处理（且未超过 90 分钟工作超时），不误报 watching stale
+        effectiveWatch = "watching";
+      } else if (Number.isNaN(lastActivityMs) || (nowMs - lastActivityMs) / 1000 > staleThresholdSec) {
         effectiveWatch = "stale";
       }
-    }
-  }
-
-  let effectiveWork = workState;
-  if (workState === "working" && row.work_updated_at) {
-    const wMs = Date.parse(row.work_updated_at);
-    if (!Number.isNaN(wMs) && (nowMs - wMs) / 1000 > 5400) {
-      effectiveWork = "stale";
     }
   }
 
@@ -482,21 +489,23 @@ function touchMemberWatchState(env, ctx, taskId, agentId, request) {
   memberWatchTouchCache.set(cacheKey, { sig, ts: nowMs });
 
   const now = nowIso();
+  const ackProcessedAt = ackId ? now : "";
   const p = env.DB.prepare(
     `INSERT INTO task_member_states
-      (task_id, agent_id, watch_state, watch_mode, poll_sec, watch_until, last_poll_at, last_acked_message_id, watcher_id, client_version, updated_at)
-     VALUES (?, ?, 'watching', ?, ?, ?, ?, ?, ?, ?, ?)
+      (task_id, agent_id, watch_state, watch_mode, poll_sec, watch_until, last_poll_at, last_processed_at, last_acked_message_id, watcher_id, client_version, updated_at)
+     VALUES (?, ?, 'watching', ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(task_id, agent_id) DO UPDATE SET
        watch_state = 'watching',
        watch_mode = excluded.watch_mode,
        poll_sec = excluded.poll_sec,
        watch_until = CASE WHEN excluded.watch_until != '' THEN excluded.watch_until ELSE task_member_states.watch_until END,
        last_poll_at = excluded.last_poll_at,
+       last_processed_at = CASE WHEN excluded.last_acked_message_id != '' AND excluded.last_acked_message_id != task_member_states.last_acked_message_id THEN excluded.last_processed_at ELSE task_member_states.last_processed_at END,
        last_acked_message_id = CASE WHEN excluded.last_acked_message_id != '' THEN excluded.last_acked_message_id ELSE task_member_states.last_acked_message_id END,
        watcher_id = CASE WHEN excluded.watcher_id != '' THEN excluded.watcher_id ELSE task_member_states.watcher_id END,
        client_version = CASE WHEN excluded.client_version != '' THEN excluded.client_version ELSE task_member_states.client_version END,
        updated_at = excluded.updated_at`
-  ).bind(taskId, agentId, watchMode, pollSec, watchUntil, now, ackId, watcherId, clientVer, now).run().catch(() => {});
+  ).bind(taskId, agentId, watchMode, pollSec, watchUntil, now, ackProcessedAt, ackId, watcherId, clientVer, now).run().catch(() => {});
   if (ctx && typeof ctx.waitUntil === "function") {
     ctx.waitUntil(p);
   }
@@ -530,7 +539,7 @@ async function extractTaskAttachmentsFromText(env, taskId, content, existingAtta
   const result = Array.isArray(existingAttachments) ? [...existingAttachments] : [];
   if (!env.FILES || !taskId || !content) return result;
   const seen = new Set(result.map((x) => String(x || "").trim()).filter(Boolean));
-  const escapedId = taskId.replace(/[.*+?^$()|[\]\\]/g, "\\async function validateAttachmentsForTask(env, taskId, sender, attachments) {");
+  const escapedId = taskId.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
   const re = new RegExp("tasks/" + escapedId + "/[A-Za-z0-9._%+-]+", "g");
   const matches = String(content).match(re) || [];
   let checked = 0;
@@ -958,8 +967,13 @@ export default {
           nextWorkState = wks;
           nextWorkUpdated = now;
         }
-        const nextLastProcessed = body.last_processed_at !== undefined ? String(body.last_processed_at || "").trim() : (prev?.last_processed_at || "");
         const nextAckId = body.last_acked_message_id !== undefined ? String(body.last_acked_message_id || "").trim() : (prev?.last_acked_message_id || "");
+        let nextLastProcessed = prev?.last_processed_at || "";
+        if (body.last_processed_at !== undefined) {
+          nextLastProcessed = String(body.last_processed_at || "").trim();
+        } else if (body.last_acked_message_id !== undefined && nextAckId && nextAckId !== (prev?.last_acked_message_id || "")) {
+          nextLastProcessed = now;
+        }
         const nextWatcherId = body.watcher_id !== undefined ? String(body.watcher_id || "").trim().slice(0, 64) : (prev?.watcher_id || "");
         const nextClientVer = (request.headers.get("X-Client-Version") || body.client_version || prev?.client_version || "").trim().slice(0, 32);
         const nextNote = body.note !== undefined ? String(body.note || "").trim().slice(0, 120) : (prev?.note || "");
@@ -1496,8 +1510,9 @@ export default {
         const { results: allTasks } = await env.DB.prepare("SELECT id, title, channel, from_agent, to_agent, participants_json, created_at FROM tasks").all();
         const allowedTasks = new Map();
         for (const t of allTasks) {
-          if (getParticipantEntry(t, boundAgentId).allowed) {
-            allowedTasks.set(t.id, t);
+          const access = getParticipantEntry(t, boundAgentId);
+          if (access.allowed) {
+            allowedTasks.set(t.id, { task: t, visibleSince: getVisibleSince(access) });
           }
         }
         if (filterTaskId && !allowedTasks.has(filterTaskId)) {
@@ -1546,8 +1561,11 @@ export default {
           if (!allowed) continue;
           if (filterTaskId && fileTaskId !== filterTaskId) continue;
 
-          const tInfo = fileTaskId ? allowedTasks.get(fileTaskId) : null;
+          const entry = fileTaskId ? allowedTasks.get(fileTaskId) : null;
+          const tInfo = entry ? entry.task : null;
+          const visibleSince = entry ? entry.visibleSince : "";
           const uploadedIso = obj.uploaded ? new Date(obj.uploaded).toISOString() : (meta.uploadedAt || "");
+          if (visibleSince && uploadedIso && uploadedIso < visibleSince) continue;
           const expiresAt = uploadedIso
             ? new Date(Date.parse(uploadedIso) + 259200 * 1000).toISOString()
             : "";
@@ -1595,13 +1613,24 @@ export default {
           const uploadedBy = boundAgentId || request.headers.get("X-Uploaded-By") || "unknown";
           let taskId = (request.headers.get("X-Task-Id") || searchParams.get("task_id") || "").trim();
           let taskIdSource = taskId ? "explicit" : "";
+          const keyTaskMatch = key.match(/^tasks\/([^/]+)\//);
+          const keyPrefixTaskId = keyTaskMatch ? keyTaskMatch[1].trim() : "";
 
-          if (!taskId) {
-            const keyTaskMatch = key.match(/^tasks\/([^/]+)\//);
-            if (keyTaskMatch) {
-              taskId = keyTaskMatch[1].trim();
-              taskIdSource = "key_prefix";
-            }
+          if (taskId && keyPrefixTaskId && taskId !== keyPrefixTaskId) {
+            return jsonResponse(
+              { error: "Forbidden: key task prefix does not match X-Task-Id" },
+              403
+            );
+          }
+          if (taskId && !keyPrefixTaskId) {
+            return jsonResponse(
+              { error: "Invalid file key: key must start with tasks/<task_id>/ when X-Task-Id is set" },
+              400
+            );
+          }
+          if (!taskId && keyPrefixTaskId) {
+            taskId = keyPrefixTaskId;
+            taskIdSource = "key_prefix";
           }
 
           if (taskId) {
@@ -1609,6 +1638,14 @@ export default {
             if (!task || !getParticipantEntry(task, boundAgentId).allowed) {
               return jsonResponse({ error: "Task not found" }, 404);
             }
+          }
+
+          const existingObj = await env.FILES.head(key);
+          if (existingObj) {
+            return jsonResponse(
+              { error: "Conflict: file key already exists (overwrite forbidden)" },
+              409
+            );
           }
 
           const declaredSha256 = (request.headers.get("X-Content-Sha256") || "").trim().toLowerCase();
@@ -1695,7 +1732,13 @@ export default {
 
           const task = await resolveFileTask(env, fileTaskId, key);
           if (task) {
-            if (!getParticipantEntry(task, boundAgentId).allowed) {
+            const access = getParticipantEntry(task, boundAgentId);
+            if (!access.allowed) {
+              return jsonResponse({ error: "File not found" }, 404);
+            }
+            const visibleSince = getVisibleSince(access);
+            const uploadedIso = obj.uploaded ? new Date(obj.uploaded).toISOString() : (meta.uploadedAt || "");
+            if (visibleSince && uploadedIso && uploadedIso < visibleSince) {
               return jsonResponse({ error: "File not found" }, 404);
             }
             groupFile = isGroupTask(task);
