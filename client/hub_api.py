@@ -95,9 +95,18 @@ def _resolve_non_colliding_path(base_dir: Path, filename: str) -> Path:
     raise RuntimeError(f"无法为重名文件生成唯一落盘路径: {filename}")
 
 
+def _default_client_dir() -> Path:
+    here = Path(__file__).resolve().parent
+    # 若从 client/versions/<ver>/ 快照目录加载，自动回到上两级 client/ 根目录，绝不把数据写入快照目录
+    if here.parent.name == "versions":
+        return here.parent.parent
+    return here
+
+
 class HubClient:
-    def __init__(self, config: dict[str, Any]):
+    def __init__(self, config: dict[str, Any], client_dir: Path | str | None = None):
         self.config = config
+        self.client_dir = Path(client_dir).resolve() if client_dir else _default_client_dir()
         self.base_url = config["hub_url"].rstrip("/")
         self.api_token = config["api_token"]
         self.agent_id = config["agent_id"]
@@ -507,7 +516,7 @@ class HubClient:
     def _downloads_root(self, dest_dir: str | None = None) -> Path:
         base_dir = Path(dest_dir or self.config.get("downloads_dir", "./downloads")).expanduser()
         if not base_dir.is_absolute():
-            base_dir = Path(__file__).resolve().parent / base_dir
+            base_dir = self.client_dir / base_dir
         base_dir.mkdir(parents=True, exist_ok=True)
         return base_dir.resolve()
 

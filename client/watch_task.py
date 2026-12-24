@@ -35,7 +35,20 @@ import httpx
 from hub_api import CLIENT_VERSION, HubClient, load_config
 import runtime_versions
 
-RELOAD_EXIT_CODE = 75
+def _default_client_dir() -> Path:
+    here = Path(__file__).resolve().parent
+    if here.parent.name == "versions":
+        return here.parent.parent
+    return here
+
+
+def _is_parent_alive(parent_pid: int) -> bool:
+    if parent_pid <= 0:
+        return True
+    # POSIX 上优先比对 os.getppid()，彻底免疫 OS PID 复用误判
+    if os.name != "nt":
+        return os.getppid() == parent_pid
+    return is_pid_alive(parent_pid)
 
 MENTION_RE = re.compile(r"@([A-Za-z0-9_.-]+)")
 
@@ -639,8 +652,8 @@ def main() -> int:
     parser.add_argument("--subscription", default="default", help="Subscription name for cursor isolation")
     parser.add_argument(
         "--state-dir",
-        default=str(Path(__file__).resolve().parent / ".watch_state"),
-        help="Directory for persistent per-agent per-task cursor & lock state",
+        default="",
+        help="Directory for persistent per-agent per-task cursor & lock state (defaults to <client_dir>/.watch_state)",
     )
     parser.add_argument("--watch-mode", default="watcher", choices=["watcher", "scheduled", "manual"], help="Reported watch mode")
     parser.add_argument("--min-poll", type=int, default=10, help="Local hard floor for poll_after_sec (default 10s)")
@@ -651,7 +664,7 @@ def main() -> int:
     parser.add_argument("--ack", nargs="?", const="__LATEST__", default=None, help="Acknowledge processed cursor and exit immediately")
     parser.add_argument("--ack-and-watch", nargs="?", const="__LATEST__", default=None, help="Explicitly acknowledge cursor (optional msg_id) and continue watching")
     parser.add_argument("--ack-up-to", default="", help="[Deprecated: use --ack-and-watch <msg_id> or --ack <msg_id>] Acknowledge up to msg_id and continue watching")
-    parser.add_argument("--client-dir", default=str(Path(__file__).resolve().parent), help="Root client/ directory containing ACTIVE pointer")
+    parser.add_argument("--client-dir", default="", help="Root client/ directory containing ACTIVE pointer (auto-detected)")
     parser.add_argument("--parent-pid", type=int, default=0, help="Launcher parent PID for orphan self-exit check")
     parser.add_argument("--active-version", default="", help="ACTIVE snapshot version_id loaded at startup")
     parser.add_argument("--wake-all", action="store_true", help="Wake on all non-self messages unless waiting_on is []")
@@ -667,8 +680,9 @@ def main() -> int:
         parser.error("必须指定 --task-id、--task-ids 或 --all 之一")
 
     cfg = load_config(args.config)
-    hub = HubClient(cfg)
-    state_dir = Path(args.state_dir)
+    client_dir = Path(args.client_dir).resolve() if args.client_dir else _default_client_dir()
+    hub = HubClient(cfg, client_dir=client_dir)
+    state_dir = Path(args.state_dir).resolve() if args.state_dir else (client_dir / ".watch_state")
     watcher_id = f"{hub.agent_id}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
     locked_ids: list[str] = []
 
@@ -724,12 +738,11 @@ def main() -> int:
         max_errors = max(1, args.max_errors)
         consecutive_errors = 0
         current_poll_sec = min_poll
-        client_dir = Path(args.client_dir).resolve()
         initial_active_ver = args.active_version or runtime_versions.resolve_code_dir(client_dir)[0]
         parent_pid = int(args.parent_pid or 0)
 
         while True:
-            if parent_pid > 0 and not is_pid_alive(parent_pid):
+            if not _is_parent_alive(parent_pid):
                 print(f"[watch_task] parent launcher PID={parent_pid} exited; releasing lock and exiting.", file=sys.stderr)
                 return 0
 
@@ -860,10 +873,10 @@ def main() -> int:
                                 break
                     if not has_pending:
                         print(
-                            f"[watch_task] detected ACTIVE version switch ({initial_active_ver} -> {cur_active_ver}), reloading via exit {RELOAD_EXIT_CODE}.",
+                            f"[watch_task] detected ACTIVE version switch ({initial_active_ver} -> {cur_active_ver}), reloading via exit 75.",
                             file=sys.stderr,
                         )
-                        return RELOAD_EXIT_CODE
+                        return 75
 
             # 同时检查单调时钟与墙上时钟（防 macOS 休眠期间 monotonic 暂停而 watch_until 已过期导致锁失效）
             remaining = min(deadline_mono - time.monotonic(), deadline_wall - time.time())
@@ -895,11 +908,11 @@ def main() -> int:
                 chunk = min(1.0, sleep_target - slept)
                 time.sleep(chunk)
                 slept += chunk
-                if parent_pid > 0 and not is_pid_alive(parent_pid):
+                if not _is_parent_alive(parent_pid):
                     return 0
                 cur_active_ver, _ = runtime_versions.resolve_code_dir(client_dir)
                 if cur_active_ver != initial_active_ver:
-                    return RELOAD_EXIT_CODE
+                    return 75
     finally:
         for tid in locked_ids:
             release_task_lock(state_dir, hub.agent_id, tid, args.subscription, watcher_id)

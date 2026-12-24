@@ -158,10 +158,32 @@ def _strip_opts(argv: list[str], opts_with_val: set[str], opts_optional_val: set
     return out
 
 
+def _is_parent_alive(parent_pid: int) -> bool:
+    if parent_pid <= 0:
+        return True
+    if os.name != "nt":
+        return os.getppid() == parent_pid
+    try:
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(parent_pid))
+        if not handle:
+            return False
+        exit_code = ctypes.c_ulong()
+        ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return bool(ok and exit_code.value == 259)
+    except Exception:
+        return False
+
+
 def main() -> int:
     raw_args = sys.argv[1:]
     custom_client_dir = _extract_opt_value(raw_args, "--client-dir")
     client_dir = Path(custom_client_dir).resolve() if custom_client_dir else CLIENT_DIR
+    custom_state_dir = _extract_opt_value(raw_args, "--state-dir")
+    effective_state_dir = str(Path(custom_state_dir).resolve()) if custom_state_dir else str(client_dir / ".watch_state")
+    raw_parent = _extract_opt_value(raw_args, "--parent-pid")
+    outer_parent_pid = int(raw_parent) if raw_parent and raw_parent.isdigit() else 0
 
     raw_max_rt = _extract_opt_value(raw_args, "--max-runtime")
     try:
@@ -175,10 +197,12 @@ def main() -> int:
     job_guard = _WindowsJobGuard()
     current_proc: subprocess.Popen | None = None
     stopping = False
+    stop_exit_code = 143
 
     def _handle_stop(signum: int, _frame) -> None:
-        nonlocal stopping
+        nonlocal stopping, stop_exit_code
         stopping = True
+        stop_exit_code = 130 if signum == signal.SIGINT else 143
         proc = current_proc
         if proc is not None and proc.poll() is None:
             try:
@@ -218,11 +242,13 @@ def main() -> int:
             # 首次启动保留用户传入的所有参数（含 --ack-and-watch / --ack-up-to），
             # 热切换重启时剥离一次性 ack 参数并传入剩余 max_runtime，避免重复 ack 或重置超时
             if iteration == 0:
-                pass_args = _strip_opts(raw_args, {"--max-runtime", "--client-dir", "--parent-pid", "--active-version"})
+                pass_args = _strip_opts(
+                    raw_args, {"--max-runtime", "--client-dir", "--state-dir", "--parent-pid", "--active-version"}
+                )
             else:
                 pass_args = _strip_opts(
                     raw_args,
-                    {"--max-runtime", "--client-dir", "--parent-pid", "--active-version", "--ack-up-to"},
+                    {"--max-runtime", "--client-dir", "--state-dir", "--parent-pid", "--active-version", "--ack-up-to"},
                     opts_optional_val={"--ack-and-watch"},
                 )
 
@@ -232,6 +258,8 @@ def main() -> int:
                 *pass_args,
                 "--client-dir",
                 str(client_dir),
+                "--state-dir",
+                effective_state_dir,
                 "--parent-pid",
                 str(os.getpid()),
                 "--active-version",
@@ -248,7 +276,7 @@ def main() -> int:
                 rc = current_proc.poll()
                 if rc is not None:
                     break
-                if stopping:
+                if stopping or not _is_parent_alive(outer_parent_pid):
                     try:
                         current_proc.terminate()
                         current_proc.wait(timeout=3.0)
@@ -257,12 +285,12 @@ def main() -> int:
                         current_proc.wait(timeout=2.0)
                     except Exception:
                         pass
-                    return 0
+                    return stop_exit_code if stopping else 143
                 time.sleep(0.15)
 
             current_proc = None
             if stopping:
-                return 0
+                return stop_exit_code
 
             if rc == RELOAD_EXIT_CODE:
                 now = time.monotonic()

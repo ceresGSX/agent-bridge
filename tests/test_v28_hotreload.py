@@ -400,8 +400,110 @@ def main() -> int:
             assert_eq(p_cb.returncode, 3, "Case 6: rapid 75 reload loop trips circuit breaker (exit 3)")
             assert_true("reload_circuit_open" in p_cb.stdout, "Case 6: circuit breaker outputs reload_circuit_open JSON")
 
-            # === Case 7: Official codex_watch_runner.py end-to-end (wake -> codex stub -> idempotent post -> --ack) ===
+            # === Case 7: Official codex_watch_runner.py (Blocking 3: direct_reply enforcement, revocation, out-of-batch ack, SIGTERM zero-orphan) ===
             runtime_versions.write_active_atomic(tclient, v2_id, "v2.8.0", v1_id)
+
+            # 7a. direct_reply="false" (string, strict boolean = False) MUST NOT post to Hub; saves local draft instead
+            with mock_state.lock:
+                before_post_count = len(mock_state.messages)
+                mock_state.messages.append(
+                    {
+                        "id": "msg-for-codex-draft",
+                        "task_id": "t-hot",
+                        "sender": "hpc-cc",
+                        "content": "please review codex runner (draft only)",
+                        "waiting_on": ["tester-agy"],
+                        "created_at": "2026-12-24T10:02:00Z",
+                    }
+                )
+            stub_draft = (
+                "import json, sys; "
+                "out = {'should_reply': True, 'reply': 'draft reply should not auto-post', 'waiting_on': [], 'ack_up_to': 'msg-for-codex-draft'}; "
+                "open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(out))"
+            )
+            p_codex_draft = subprocess.run(
+                [
+                    sys.executable,
+                    str(tclient / "codex_watch_runner.py"),
+                    "--client-dir",
+                    str(tclient),
+                    "--config",
+                    str(cfg_path),
+                    "--task-id",
+                    "t-hot",
+                    "--min-poll",
+                    "5",
+                    "--wake-all",
+                    "--once",
+                    "--codex-cmd-json",
+                    json.dumps([sys.executable, "-c", stub_draft, "{output_file}"]),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            assert_eq(p_codex_draft.returncode, 0, "Case 7a: codex_watch_runner --once exits 0 when direct_reply=false")
+            draft_res = json.loads(p_codex_draft.stdout.strip().splitlines()[-1])
+            assert_eq(draft_res.get("event"), "draft_saved_for_approval", "Case 7a: event == draft_saved_for_approval")
+            assert_eq(draft_res.get("replied"), False, "Case 7a: direct_reply=false blocks Hub posting in code")
+            assert_true(Path(draft_res["draft_path"]).is_file(), "Case 7a: local draft file saved")
+            with mock_state.lock:
+                assert_eq(len(mock_state.messages), before_post_count + 1, "Case 7a: zero reply posted to Hub")
+
+            # 7b. direct_reply=True posts cleanly AND mid-generation revocation blocks posting (0 posts)
+            cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_obj["auth"]["direct_reply"] = True
+            cfg_path.write_text(json.dumps(cfg_obj), encoding="utf-8")
+
+            with mock_state.lock:
+                mock_state.messages.append(
+                    {
+                        "id": "msg-for-codex-revoke",
+                        "task_id": "t-hot",
+                        "sender": "hpc-cc",
+                        "content": "trigger mid-gen revocation",
+                        "waiting_on": ["tester-agy"],
+                        "created_at": "2026-12-24T10:02:30Z",
+                    }
+                )
+            stub_revoke = (
+                "import json, sys; "
+                f"p = {str(cfg_path)!r}; "
+                "c = json.load(open(p, encoding='utf-8')); c['auth']['direct_reply'] = False; "
+                "open(p, 'w', encoding='utf-8').write(json.dumps(c)); "
+                "out = {'should_reply': True, 'reply': 'revoked mid-gen', 'waiting_on': [], 'ack_up_to': 'msg-for-codex-revoke'}; "
+                "open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(out))"
+            )
+            p_revoke = subprocess.run(
+                [
+                    sys.executable,
+                    str(tclient / "codex_watch_runner.py"),
+                    "--client-dir",
+                    str(tclient),
+                    "--config",
+                    str(cfg_path),
+                    "--task-id",
+                    "t-hot",
+                    "--min-poll",
+                    "5",
+                    "--wake-all",
+                    "--once",
+                    "--codex-cmd-json",
+                    json.dumps([sys.executable, "-c", stub_revoke, "{output_file}"]),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            assert_eq(p_revoke.returncode, 0, "Case 7b: mid-generation revocation exits 0")
+            rev_res = json.loads(p_revoke.stdout.strip().splitlines()[-1])
+            assert_eq(rev_res.get("replied"), False, "Case 7b: mid-generation revocation blocks posting (0 posts)")
+
+            # 7c. direct_reply=True (unrevoked) posts cleanly & advances cursor
+            cfg_obj["auth"]["direct_reply"] = True
+            cfg_path.write_text(json.dumps(cfg_obj), encoding="utf-8")
             with mock_state.lock:
                 mock_state.messages.append(
                     {
@@ -410,7 +512,7 @@ def main() -> int:
                         "sender": "hpc-cc",
                         "content": "please review codex runner",
                         "waiting_on": ["tester-agy"],
-                        "created_at": "2026-12-24T10:02:00Z",
+                        "created_at": "2026-12-24T10:03:00Z",
                     }
                 )
             stub_code = (
@@ -418,7 +520,6 @@ def main() -> int:
                 "out = {'should_reply': True, 'reply': 'codex runner verified!', 'waiting_on': [], 'ack_up_to': 'msg-for-codex-1'}; "
                 "open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(out))"
             )
-            stub_cmd_json = json.dumps([sys.executable, "-c", stub_code, "{output_file}"])
             p_codex = subprocess.run(
                 [
                     sys.executable,
@@ -429,31 +530,170 @@ def main() -> int:
                     str(cfg_path),
                     "--task-id",
                     "t-hot",
-                    "--state-dir",
-                    str(state_dir),
                     "--min-poll",
                     "5",
                     "--wake-all",
                     "--once",
                     "--codex-cmd-json",
-                    stub_cmd_json,
+                    json.dumps([sys.executable, "-c", stub_code, "{output_file}"]),
                 ],
                 capture_output=True,
                 text=True,
                 timeout=20,
                 check=False,
             )
-            assert_eq(p_codex.returncode, 0, "Case 7: codex_watch_runner.py --once exits 0 cleanly")
+            assert_eq(p_codex.returncode, 0, "Case 7c: codex_watch_runner --once with direct_reply=True exits 0")
             codex_res = json.loads(p_codex.stdout.strip().splitlines()[-1])
-            assert_eq(codex_res.get("event"), "codex_handled", "Case 7: codex_handled event emitted")
-            assert_eq(codex_res.get("replied"), True, "Case 7: Codex runner posted reply to Hub")
-            assert_eq(codex_res["ack_result"]["acked_after_id"], "msg-for-codex-1", "Case 7: --ack advanced cursor to msg-for-codex-1")
-            assert_eq(codex_res["ack_result"]["remaining_pending"], 0, "Case 7: pending_events cleared cleanly")
+            assert_eq(codex_res.get("event"), "codex_handled", "Case 7c: codex_handled event emitted")
+            assert_eq(codex_res.get("replied"), True, "Case 7c: Codex runner posted reply to Hub")
+            assert_eq(codex_res["ack_result"]["acked_after_id"], "msg-for-codex-1", "Case 7c: --ack advanced cursor")
+            assert_eq(codex_res["ack_result"]["remaining_pending"], 0, "Case 7c: pending_events cleared")
+
+            # 7d. Out-of-batch ack_up_to rejected (keeps pending_events, exits 3)
+            with mock_state.lock:
+                mock_state.messages.append(
+                    {
+                        "id": "msg-for-codex-badack",
+                        "task_id": "t-hot",
+                        "sender": "hpc-cc",
+                        "content": "test bad ack",
+                        "waiting_on": ["tester-agy"],
+                        "created_at": "2026-12-24T10:03:30Z",
+                    }
+                )
+            stub_badack = (
+                "import json, sys; "
+                "out = {'should_reply': False, 'reply': '', 'waiting_on': [], 'ack_up_to': 'out-of-batch-999'}; "
+                "open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(out))"
+            )
+            p_badack = subprocess.run(
+                [
+                    sys.executable,
+                    str(tclient / "codex_watch_runner.py"),
+                    "--client-dir",
+                    str(tclient),
+                    "--config",
+                    str(cfg_path),
+                    "--task-id",
+                    "t-hot",
+                    "--min-poll",
+                    "5",
+                    "--wake-all",
+                    "--once",
+                    "--codex-cmd-json",
+                    json.dumps([sys.executable, "-c", stub_badack, "{output_file}"]),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            assert_eq(p_badack.returncode, 3, "Case 7d: out-of-batch ack_up_to rejected (exit 3)")
+            st_chk = watch_task.load_state(
+                watch_task.state_file_path(state_dir, "tester-agy", "t-hot", "default"),
+                "tester-agy",
+                "t-hot",
+            )
+            assert_true(len(st_chk.get("pending_events") or []) >= 1, "Case 7d: pending_events preserved on invalid ack")
+            # Clear pending_events for next test
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(tclient / "watch_task.py"),
+                    "--client-dir",
+                    str(tclient),
+                    "--config",
+                    str(cfg_path),
+                    "--task-id",
+                    "t-hot",
+                    "--ack",
+                    "msg-for-codex-badack",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+
+            # 7e. SIGTERM on codex_watch_runner leaves zero orphan launcher/watcher & zero stale locks
+            p_cr = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(tclient / "codex_watch_runner.py"),
+                    "--client-dir",
+                    str(tclient),
+                    "--config",
+                    str(cfg_path),
+                    "--task-id",
+                    "t-hot",
+                    "--min-poll",
+                    "5",
+                    "--wake-all",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            lk_cr = wait_for_lock()
+            assert_true(lk_cr is not None, "Case 7e: codex_watch_runner started inner watcher and acquired lock")
+            cr_child_pid = int(lk_cr["pid"])
+            p_cr.terminate()
+            p_cr.wait(timeout=8)
+            time.sleep(0.8)
+            assert_eq(watch_task.is_pid_alive(cr_child_pid), False, "Case 7e: inner watcher exited on runner SIGTERM")
+            assert_eq(watch_task.read_live_lock(state_dir, "tester-agy", "t-hot"), None, "Case 7e: watcher lock cleaned")
+
+            # === Case 8: Blocking 1 & 2 (NO --state-dir passed + downloads anchored to client/ + cleanup guard) ===
+            # 8a. Launch watch_launcher WITHOUT --state-dir -> must use tclient/.watch_state and NOT versions/<id>/.watch_state
+            no_sd_cmd = [
+                sys.executable,
+                str(tclient / "watch_launcher.py"),
+                "--config",
+                str(cfg_path),
+                "--task-id",
+                "t-hot",
+                "--min-poll",
+                "5",
+                "--max-runtime",
+                "60",
+                "--wake-all",
+            ]
+            p_nosd = subprocess.Popen(no_sd_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            lk_nosd = wait_for_lock()
+            assert_true(lk_nosd is not None, "Case 8a (Blocking 1): launcher without --state-dir writes lock to client/.watch_state")
+            # get_watch_plan must see this live lock as already_watching!
+            rt_chk, _ = mgr.acquire(str(cfg_path))
+            try:
+                plan_seen = rt_chk.mcp_core_mod.get_watch_plan(
+                    hub=rt_chk.hub,
+                    client_dir=tclient,
+                    config_path=str(cfg_path),
+                    watch_task_mod=rt_chk.watch_task_mod,
+                    task_id="t-hot",
+                )
+                assert_eq(plan_seen["action"], "already_watching", "Case 8a (Blocking 1): get_watch_plan sees launcher lock without --state-dir")
+                # 8b (Blocking 2): snapshot-loaded HubClient._downloads_root() MUST resolve to tclient/downloads, NOT versions/<id>/downloads
+                dl_root = rt_chk.hub._downloads_root()
+                assert_eq(dl_root, (tclient / "downloads").resolve(), "Case 8b (Blocking 2): snapshot HubClient downloads_dir anchored to client/downloads")
+            finally:
+                mgr.release(rt_chk)
+            p_nosd.terminate()
+            rc_term = p_nosd.wait(timeout=8)
+            assert_true(rc_term != 0, "Case 8a: launcher stop signal returns non-zero exit code (not confused with wake 0)")
+
+            # 8c (Blocking 2 cleanup guard): unexpected file inside old snapshot prevents rmtree deletion
+            guard_snap = tclient / "versions" / "20200101000000-old-guard"
+            guard_snap.mkdir(parents=True, exist_ok=True)
+            (guard_snap / "user_data.txt").write_text("do not delete me", encoding="utf-8")
+            (tclient / "mcp_core.py").write_text(orig_mc_src + "\n# v5 guard\n", encoding="utf-8")
+            res_guard = activate.activate_current(tclient, keep_old=2)
+            assert_eq(res_guard.get("ok"), True, "Case 8c: activate with cleanup guard succeeds")
+            assert_true((guard_snap / "user_data.txt").is_file(), "Case 8c (Blocking 2): snapshot with extra user data NOT deleted")
 
             # Verify get_watch_plan for codex returns codex_watch_runner.py
             cfg_codex = json.loads(cfg_path.read_text(encoding="utf-8"))
             cfg_codex["agent_id"] = "demo-codex"
-            hub_codex = mcp_server.hub_api.HubClient(cfg_codex)
+            hub_codex = mcp_server.hub_api.HubClient(cfg_codex, client_dir=tclient)
             try:
                 plan_codex = mcp_core.get_watch_plan(
                     hub=hub_codex,
@@ -462,8 +702,8 @@ def main() -> int:
                     watch_task_mod=watch_task,
                     task_id="t-hot",
                 )
-                assert_eq(plan_codex["action"], "start_codex_external_runner", "Case 7b: get_watch_plan for codex -> start_codex_external_runner")
-                assert_true(plan_codex["command_argv"][1].endswith("codex_watch_runner.py"), "Case 7b: command_argv points to codex_watch_runner.py")
+                assert_eq(plan_codex["action"], "start_codex_external_runner", "Case 7f: get_watch_plan for codex -> start_codex_external_runner")
+                assert_true(plan_codex["command_argv"][1].endswith("codex_watch_runner.py"), "Case 7f: command_argv points to codex_watch_runner.py")
             finally:
                 hub_codex.close()
 

@@ -139,7 +139,9 @@ def activate_current(client_dir: Path, keep_old: int = 5) -> dict:
             previous_version_id=prev_id,
         )
 
-        # 清理过旧快照（始终保留当前与上一版本）
+        # 清理过旧快照（始终保留当前与上一版本；若旧快照内出现核心模块/__pycache__之外的文件则拒绝删除，防误删数据）
+        allowed_entries = set(CORE_MODULES) | {"__pycache__"}
+        skipped_cleanup: list[str] = []
         dirs = sorted([d for d in vroot.iterdir() if d.is_dir()], key=lambda p: p.name, reverse=True)
         protected = {ver_id, prev_id}
         kept = 0
@@ -148,9 +150,13 @@ def activate_current(client_dir: Path, keep_old: int = 5) -> dict:
                 continue
             kept += 1
             if kept > max(1, keep_old - 2):
+                unexpected = [p.name for p in d.iterdir() if p.name not in allowed_entries]
+                if unexpected:
+                    skipped_cleanup.append(f"{d.name} (含非代码文件: {', '.join(unexpected[:5])})")
+                    continue
                 shutil.rmtree(d, ignore_errors=True)
 
-        return {
+        out = {
             "ok": True,
             "event": "activated",
             "version_id": ver_id,
@@ -158,6 +164,9 @@ def activate_current(client_dir: Path, keep_old: int = 5) -> dict:
             "previous_version_id": prev_id,
             "snapshot_dir": str(snap_dir),
         }
+        if skipped_cleanup:
+            out["skipped_cleanup"] = skipped_cleanup
+        return out
     except Exception as exc:
         shutil.rmtree(snap_dir, ignore_errors=True)
         return {

@@ -110,7 +110,7 @@ class _HotReloadManager:
     def _build_runtime(self, version_id: str, code_dir: Path, config_path: str) -> _RuntimeHandle:
         if version_id == "source" and code_dir == self.client_dir.resolve():
             cfg = hub_api.load_config(config_path or None)
-            hub = hub_api.HubClient(cfg)
+            hub = hub_api.HubClient(cfg, client_dir=self.client_dir)
             return _RuntimeHandle("source", code_dir, hub, hub_api, watch_task, mcp_core)
 
         safe_tag = re.sub(r"[^A-Za-z0-9_]", "_", version_id)
@@ -125,7 +125,7 @@ class _HotReloadManager:
         mc_mod = self._load_isolated_module(prefix, "mcp_core", code_dir / "mcp_core.py", deps)
 
         cfg = ha_mod.load_config(config_path or None)
-        hub = ha_mod.HubClient(cfg)
+        hub = ha_mod.HubClient(cfg, client_dir=self.client_dir)
         return _RuntimeHandle(version_id, code_dir, hub, ha_mod, wt_mod, mc_mod)
 
     def acquire(self, config_path: str) -> tuple[_RuntimeHandle, str]:
