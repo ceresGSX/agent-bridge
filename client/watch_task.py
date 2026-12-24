@@ -33,6 +33,9 @@ from typing import Any
 import httpx
 
 from hub_api import CLIENT_VERSION, HubClient, load_config
+import runtime_versions
+
+RELOAD_EXIT_CODE = 75
 
 MENTION_RE = re.compile(r"@([A-Za-z0-9_.-]+)")
 
@@ -645,9 +648,12 @@ def main() -> int:
     parser.add_argument("--max-runtime", type=int, default=3600, help="Max runtime in seconds before clean exit (default 3600s)")
     parser.add_argument("--max-errors", type=int, default=10, help="Consecutive transient errors before waking session (default 10)")
     parser.add_argument("--once", action="store_true", help="Poll once and print JSON status")
-    parser.add_argument("--ack", nargs="?", const="__LATEST__", default=None, help="Acknowledge processed cursor and exit")
-    parser.add_argument("--ack-up-to", default="", help="Explicitly acknowledge up to this message_id before watching")
-    parser.add_argument("--ack-and-watch", action="store_true", help="Acknowledge pending events first, then continue watching")
+    parser.add_argument("--ack", nargs="?", const="__LATEST__", default=None, help="Acknowledge processed cursor and exit immediately")
+    parser.add_argument("--ack-and-watch", nargs="?", const="__LATEST__", default=None, help="Explicitly acknowledge cursor (optional msg_id) and continue watching")
+    parser.add_argument("--ack-up-to", default="", help="[Deprecated: use --ack-and-watch <msg_id> or --ack <msg_id>] Acknowledge up to msg_id and continue watching")
+    parser.add_argument("--client-dir", default=str(Path(__file__).resolve().parent), help="Root client/ directory containing ACTIVE pointer")
+    parser.add_argument("--parent-pid", type=int, default=0, help="Launcher parent PID for orphan self-exit check")
+    parser.add_argument("--active-version", default="", help="ACTIVE snapshot version_id loaded at startup")
     parser.add_argument("--wake-all", action="store_true", help="Wake on all non-self messages unless waiting_on is []")
     parser.add_argument("--wake-on-system", action="store_true", help="Also wake on system audit messages")
     args = parser.parse_args()
@@ -674,10 +680,15 @@ def main() -> int:
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0
 
-        if args.ack_up_to:
+        if args.ack_and_watch is not None:
+            ack_id = "" if args.ack_and_watch == "__LATEST__" else args.ack_and_watch
+            _ack_targets(state_dir, hub.agent_id, target_ids, args.subscription, ack_id, hub=hub)
+        elif args.ack_up_to:
+            print(
+                "[watch_task] 提示: --ack-up-to 后续将弃用；确认即退出请用 --ack <msg_id>，确认并继续监听请用 --ack-and-watch <msg_id>。",
+                file=sys.stderr,
+            )
             _ack_targets(state_dir, hub.agent_id, target_ids, args.subscription, args.ack_up_to, hub=hub)
-        elif args.ack_and_watch:
-            _ack_targets(state_dir, hub.agent_id, target_ids, args.subscription, "", hub=hub)
 
         min_poll = max(5, args.min_poll)
         max_poll = max(min_poll, args.max_poll)
@@ -713,8 +724,15 @@ def main() -> int:
         max_errors = max(1, args.max_errors)
         consecutive_errors = 0
         current_poll_sec = min_poll
+        client_dir = Path(args.client_dir).resolve()
+        initial_active_ver = args.active_version or runtime_versions.resolve_code_dir(client_dir)[0]
+        parent_pid = int(args.parent_pid or 0)
 
         while True:
+            if parent_pid > 0 and not is_pid_alive(parent_pid):
+                print(f"[watch_task] parent launcher PID={parent_pid} exited; releasing lock and exiting.", file=sys.stderr)
+                return 0
+
             watch_headers = {
                 "X-Watch-Mode": args.watch_mode,
                 "X-Watch-Poll-Sec": str(current_poll_sec),
@@ -824,6 +842,29 @@ def main() -> int:
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
                 return 0
 
+            # 检查机主是否通过 activate.py 原子切换了 ACTIVE 快照；
+            # 仅在当前无未确认 pending_events 时才以退出码 75 交由 watch_launcher 原地热切，确保不丢消息
+            if not should_wake:
+                cur_active_ver, _ = runtime_versions.resolve_code_dir(client_dir)
+                if cur_active_ver != initial_active_ver:
+                    has_pending = False
+                    if target_ids:
+                        for tid in target_ids:
+                            st_chk = load_state(
+                                state_file_path(state_dir, hub.agent_id, tid, args.subscription),
+                                hub.agent_id,
+                                tid,
+                            )
+                            if st_chk.get("pending_events"):
+                                has_pending = True
+                                break
+                    if not has_pending:
+                        print(
+                            f"[watch_task] detected ACTIVE version switch ({initial_active_ver} -> {cur_active_ver}), reloading via exit {RELOAD_EXIT_CODE}.",
+                            file=sys.stderr,
+                        )
+                        return RELOAD_EXIT_CODE
+
             # 同时检查单调时钟与墙上时钟（防 macOS 休眠期间 monotonic 暂停而 watch_until 已过期导致锁失效）
             remaining = min(deadline_mono - time.monotonic(), deadline_wall - time.time())
             if remaining <= 0:
@@ -847,7 +888,18 @@ def main() -> int:
                 )
                 return 2
 
-            time.sleep(min(sleep_sec, remaining))
+            # 分段休眠（每 1s 检查一次父进程存活与 ACTIVE 切换），确保快速响应热更新和防孤儿退出
+            sleep_target = min(sleep_sec, remaining)
+            slept = 0.0
+            while slept < sleep_target:
+                chunk = min(1.0, sleep_target - slept)
+                time.sleep(chunk)
+                slept += chunk
+                if parent_pid > 0 and not is_pid_alive(parent_pid):
+                    return 0
+                cur_active_ver, _ = runtime_versions.resolve_code_dir(client_dir)
+                if cur_active_ver != initial_active_ver:
+                    return RELOAD_EXIT_CODE
     finally:
         for tid in locked_ids:
             release_task_lock(state_dir, hub.agent_id, tid, args.subscription, watcher_id)

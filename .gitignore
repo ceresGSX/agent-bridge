@@ -10,4 +10,6 @@ client/config.*.json
 !client/config.example.json
 client/downloads/
 client/.watch_state/
+client/versions/
+client/ACTIVE
 .agent-bridge-files/

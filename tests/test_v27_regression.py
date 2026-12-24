@@ -50,7 +50,10 @@ def run_offline_tests() -> None:
     ]:
         py_compile.compile(str(pyf), doraise=True)
     assert_true(True, "py_compile all Python scripts")
-    assert_eq(hub_api.CLIENT_VERSION, "v2.7.3", "CLIENT_VERSION == v2.7.3")
+    assert_true(
+        hub_api._parse_semver(hub_api.CLIENT_VERSION) >= (2, 7, 3),
+        "CLIENT_VERSION >= v2.7.3",
+    )
 
     # 2. B5: local auth resolution (fail-closed valid_until, no model dir escalation, per-task override)
     cfg_default: dict = {}
