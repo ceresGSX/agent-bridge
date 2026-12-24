@@ -1,23 +1,26 @@
 """
-Agent Bridge Zero-Token Local Watcher (v2.6.0)
+Agent Bridge Zero-Token Local Watcher (v2.7.0)
 
-核心能力（v2.5 + v2.6 三方共识升级）：
-- 支持单任务（--task-id）、多任务（--task-ids id1,id2）与全收件箱自动监听（--all），通过批量 GET /api/watch 一次轮询多任务，无新消息零 LLM Token；
-- 支持 --ack-and-watch：一条命令先确认上一轮游标，再直接继续进入零 Token 监听；
-- 唤醒包附带 skipped_summaries（被跳过的 waiting_on: [] 纯同步/系统消息的发送者、时间与前 100 字摘要），彻底告别漏看；
-- 遇到 401/403 永久鉴权失败或连续网络错误达 --max-errors（默认 5 次）立即以退出码 3 退出并唤醒会话，绝不静默重试到超时；
-- 本地硬夹取 poll_after_sec 到 [10s, 600s]，单次最长运行 60 分钟自动退出，按 agent_id + task_id 独立持久化游标与两阶段确认。
+核心能力（v2.7.0 三方共识定稿）：
+- 每个任务独立一个 watcher + 按 (agent_id, task_id) 独立 PID 防重锁（不同任务完全并行，同一任务不重复启动）；
+- 轮询自动携带 X-Watch-Mode / X-Watch-Poll-Sec / X-Watch-Until / X-Watch-Ack-Id / X-Watcher-Id，向 Hub 透明同步本机在当前任务的监督状态（Hub 侧 3 分钟变化优先节流，不消耗额外请求）；
+- 支持显式 --ack-up-to <msg_id>（精准确认到已处理消息 ID，不盲目确认最新防误吞新消息）；
+- 本地持久化三时间戳（last_poll_at / last_wake_at / last_acked_at）与 skipped_summaries（防漏纯同步消息）；
+- 遇 401/403 永久错误或连续失败达 --max-errors（默认 5）立即以退出码 3 退出唤醒会话。
 
 退出码约定：
   0: 命中需要唤醒的新消息（或 --ack / --once 正常结束）
-  2: 达到 max-runtime 上限正常退出（防止无人值守空挂）
+  2: 达到 max-runtime 上限正常退出（防无人值守空挂）
   3: 遇 401/403 永久认证失败或连续失败达阈值，主动唤醒会话排查
+  4: 同机同任务已有存活的 watcher（PID 锁拦截，避免重复监视）
   1: 参数或致命错误
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
+import datetime
 import json
 import os
 import re
@@ -34,8 +37,38 @@ from hub_api import CLIENT_VERSION, HubClient, load_config
 MENTION_RE = re.compile(r"@([A-Za-z0-9_.-]+)")
 
 
+def now_utc_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def clamp(val: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, val))
+
+
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            exit_code = ctypes.c_ulong()
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return bool(ok and exit_code.value == 259)  # STILL_ACTIVE = 259
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
 
 
 def state_file_path(state_dir: Path, agent_id: str, task_id: str, sub: str = "default") -> Path:
@@ -43,6 +76,68 @@ def state_file_path(state_dir: Path, agent_id: str, task_id: str, sub: str = "de
     safe_task = re.sub(r"[^A-Za-z0-9_.-]", "_", task_id)
     safe_sub = re.sub(r"[^A-Za-z0-9_.-]", "_", sub)
     return state_dir / safe_agent / f"{safe_task}.{safe_sub}.json"
+
+
+def lock_file_path(state_dir: Path, agent_id: str, task_id: str, sub: str = "default") -> Path:
+    return state_file_path(state_dir, agent_id, task_id, sub).with_suffix(".lock")
+
+
+def read_live_lock(state_dir: Path, agent_id: str, task_id: str, sub: str = "default") -> dict[str, Any] | None:
+    """检查该 (agent_id, task_id) 是否已有存活的本地 watcher 进程。"""
+    lp = lock_file_path(state_dir, agent_id, task_id, sub)
+    if not lp.is_file():
+        return None
+    try:
+        info = json.loads(lp.read_text(encoding="utf-8"))
+        pid = int(info.get("pid") or 0)
+        if pid == os.getpid() or is_pid_alive(pid):
+            return info
+        # 僵尸锁自动清理
+        lp.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return None
+
+
+def acquire_task_lock(
+    state_dir: Path,
+    agent_id: str,
+    task_id: str,
+    sub: str,
+    watcher_id: str,
+    watch_until: str,
+    poll_sec: int,
+) -> tuple[bool, dict[str, Any] | None]:
+    existing = read_live_lock(state_dir, agent_id, task_id, sub)
+    if existing and int(existing.get("pid") or 0) != os.getpid():
+        return False, existing
+    lp = lock_file_path(state_dir, agent_id, task_id, sub)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    info = {
+        "pid": os.getpid(),
+        "agent_id": agent_id,
+        "task_id": task_id,
+        "watcher_id": watcher_id,
+        "started_at": now_utc_iso(),
+        "watch_until": watch_until,
+        "poll_sec": poll_sec,
+    }
+    tmp = lp.with_suffix(f".tmp.{uuid.uuid4().hex[:6]}")
+    tmp.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, lp)
+    return True, info
+
+
+def release_task_lock(state_dir: Path, agent_id: str, task_id: str, sub: str, watcher_id: str) -> None:
+    lp = lock_file_path(state_dir, agent_id, task_id, sub)
+    if not lp.is_file():
+        return
+    try:
+        info = json.loads(lp.read_text(encoding="utf-8"))
+        if info.get("watcher_id") == watcher_id or int(info.get("pid") or 0) == os.getpid():
+            lp.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def load_state(path: Path, agent_id: str, task_id: str) -> dict[str, Any]:
@@ -55,6 +150,9 @@ def load_state(path: Path, agent_id: str, task_id: str) -> dict[str, Any]:
                 data.setdefault("acked_after_id", "")
                 data.setdefault("fetched_after_id", "")
                 data.setdefault("last_coordination_rev", -1)
+                data.setdefault("last_poll_at", "")
+                data.setdefault("last_wake_at", "")
+                data.setdefault("last_acked_at", "")
                 data.setdefault("pending_events", [])
                 data.setdefault("skipped_buffer", [])
                 data.setdefault("seen_message_ids", [])
@@ -67,6 +165,9 @@ def load_state(path: Path, agent_id: str, task_id: str) -> dict[str, Any]:
         "acked_after_id": "",
         "fetched_after_id": "",
         "last_coordination_rev": -1,
+        "last_poll_at": "",
+        "last_wake_at": "",
+        "last_acked_at": "",
         "pending_events": [],
         "skipped_buffer": [],
         "seen_message_ids": [],
@@ -168,14 +269,28 @@ def fetch_all_since_cursor(
 
 def ack_state(state_path: Path, agent_id: str, task_id: str, ack_id: str = "") -> dict[str, Any]:
     state = load_state(state_path, agent_id, task_id)
+    now = now_utc_iso()
     if ack_id:
         state["acked_after_id"] = ack_id
+        # 仅移除 ack_id 之前或等于 ack_id 的 pending_events，防止误吞之后新到的消息
+        pending = state.get("pending_events") or []
+        idx = -1
+        for i, m in enumerate(pending):
+            if str(m.get("id") or "") == ack_id:
+                idx = i
+                break
+        if idx >= 0:
+            state["pending_events"] = pending[idx + 1 :]
+        elif not state.get("fetched_after_id") or state.get("fetched_after_id") == ack_id:
+            state["pending_events"] = []
         if not state.get("fetched_after_id"):
             state["fetched_after_id"] = ack_id
     elif state.get("fetched_after_id"):
         state["acked_after_id"] = state["fetched_after_id"]
-    state["pending_events"] = []
-    state["skipped_buffer"] = []
+        state["pending_events"] = []
+    if not state.get("pending_events"):
+        state["skipped_buffer"] = []
+    state["last_acked_at"] = now
     save_state_atomic(state_path, state)
     return {
         "ok": True,
@@ -183,6 +298,7 @@ def ack_state(state_path: Path, agent_id: str, task_id: str, ack_id: str = "") -
         "agent_id": agent_id,
         "task_id": task_id,
         "acked_after_id": state["acked_after_id"],
+        "remaining_pending": len(state.get("pending_events") or []),
     }
 
 
@@ -199,6 +315,8 @@ def _evaluate_watch_item(
     my_id = hub.agent_id
     task_id = str(watch_item.get("task_id") or "")
     state = load_state(state_path, my_id, task_id)
+    now = now_utc_iso()
+    state["last_poll_at"] = now
 
     if state.get("pending_events"):
         return True, min_poll, {
@@ -260,7 +378,7 @@ def _evaluate_watch_item(
         seen_set.add(mid)
         state["seen_message_ids"].append(mid)
         should_wake, reason = should_wake_for_message(
-            m, my_id, wake_all=wake_all, wake_on_system=wake_on_system
+            m, my_agent_id=my_id, wake_all=wake_all, wake_on_system=wake_on_system
         )
         if should_wake:
             entry = dict(m)
@@ -277,6 +395,7 @@ def _evaluate_watch_item(
 
     if wake_msgs:
         state["pending_events"] = wake_msgs
+        state["last_wake_at"] = now
         save_state_atomic(state_path, state)
         return True, suggested_poll, {
             "event": "wake",
@@ -319,8 +438,8 @@ def poll_once(
     wake_all: bool = False,
     wake_on_system: bool = False,
     init_after_id: str = "",
+    watch_headers: dict[str, str] | None = None,
 ) -> tuple[bool, int, dict[str, Any]]:
-    """兼容 v2.5 单任务调用入口。"""
     state = load_state(state_path, hub.agent_id, task_id)
     if state.get("pending_events"):
         return True, min_poll, {
@@ -333,7 +452,10 @@ def poll_once(
             "messages": state["pending_events"],
             "skipped_summaries": state.get("skipped_buffer", []),
         }
-    w = hub.watch_task(task_id)
+    hdrs = dict(watch_headers or {})
+    if state.get("acked_after_id") and "X-Watch-Ack-Id" not in hdrs:
+        hdrs["X-Watch-Ack-Id"] = state["acked_after_id"]
+    w = hub.watch_task(task_id, watch_headers=hdrs or None)
     return _evaluate_watch_item(
         hub=hub,
         state_path=state_path,
@@ -356,9 +478,9 @@ def poll_multi_once(
     wake_all: bool = False,
     wake_on_system: bool = False,
     init_after_id: str = "",
+    watch_headers: dict[str, str] | None = None,
 ) -> tuple[bool, int, dict[str, Any]]:
-    """批量轮询多个任务（或全部活跃任务），任一任务命中即合并返回唤醒包。"""
-    batch_res = hub.watch_tasks(task_ids=task_ids)
+    batch_res = hub.watch_tasks(task_ids=task_ids, watch_headers=watch_headers or None)
     items = batch_res.get("tasks") or []
     woke_tasks: list[dict[str, Any]] = []
     min_sleep = max_poll
@@ -431,24 +553,26 @@ def _ack_targets(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Agent Bridge Zero-Token Local Watcher v2.6.0")
+    parser = argparse.ArgumentParser(description="Agent Bridge Zero-Token Local Watcher v2.7.0")
     parser.add_argument("--config", default=None, help="Path to config.json")
-    parser.add_argument("--task-id", default="", help="Single Task ID to watch")
-    parser.add_argument("--task-ids", default="", help="Comma-separated Task IDs to watch in one process")
+    parser.add_argument("--task-id", default="", help="Single Task ID to watch (recommended: 1 task = 1 watcher)")
+    parser.add_argument("--task-ids", default="", help="Optional comma-separated Task IDs")
     parser.add_argument("--all", action="store_true", help="Watch all active visible tasks in inbox")
     parser.add_argument("--after-id", default="", help="Initial cursor message ID (single task only)")
     parser.add_argument("--subscription", default="default", help="Subscription name for cursor isolation")
     parser.add_argument(
         "--state-dir",
         default=str(Path(__file__).resolve().parent / ".watch_state"),
-        help="Directory for persistent per-agent per-task cursor state",
+        help="Directory for persistent per-agent per-task cursor & lock state",
     )
+    parser.add_argument("--watch-mode", default="watcher", choices=["watcher", "scheduled", "manual"], help="Reported watch mode")
     parser.add_argument("--min-poll", type=int, default=10, help="Local hard floor for poll_after_sec (default 10s)")
     parser.add_argument("--max-poll", type=int, default=600, help="Local hard ceiling for poll_after_sec (default 600s)")
     parser.add_argument("--max-runtime", type=int, default=3600, help="Max runtime in seconds before clean exit (default 3600s)")
     parser.add_argument("--max-errors", type=int, default=5, help="Consecutive transient errors before waking session (default 5)")
     parser.add_argument("--once", action="store_true", help="Poll once and print JSON status")
     parser.add_argument("--ack", nargs="?", const="__LATEST__", default=None, help="Acknowledge processed cursor and exit")
+    parser.add_argument("--ack-up-to", default="", help="Explicitly acknowledge up to this message_id before watching")
     parser.add_argument("--ack-and-watch", action="store_true", help="Acknowledge pending events first, then continue watching")
     parser.add_argument("--wake-all", action="store_true", help="Wake on all non-self messages unless waiting_on is []")
     parser.add_argument("--wake-on-system", action="store_true", help="Also wake on system audit messages")
@@ -465,6 +589,8 @@ def main() -> int:
     cfg = load_config(args.config)
     hub = HubClient(cfg)
     state_dir = Path(args.state_dir)
+    watcher_id = f"{hub.agent_id}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+    locked_ids: list[str] = []
 
     try:
         if args.ack is not None:
@@ -474,16 +600,52 @@ def main() -> int:
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0
 
-        if args.ack_and_watch:
+        if args.ack_up_to:
+            _ack_targets(state_dir, hub.agent_id, target_ids, args.subscription, args.ack_up_to)
+        elif args.ack_and_watch:
             _ack_targets(state_dir, hub.agent_id, target_ids, args.subscription, "")
 
         min_poll = max(5, args.min_poll)
         max_poll = max(min_poll, args.max_poll)
-        deadline = time.monotonic() + max(10, args.max_runtime)
+        runtime_sec = max(10, args.max_runtime)
+        deadline = time.monotonic() + runtime_sec
+        watch_until_iso = (
+            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=runtime_sec)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # 按 (agent_id, task_id) 独立加 PID 防重锁（--once 模式不抢锁）
+        if not args.once and target_ids:
+            for tid in target_ids:
+                ok_lock, existing_lock = acquire_task_lock(
+                    state_dir, hub.agent_id, tid, args.subscription, watcher_id, watch_until_iso, min_poll
+                )
+                if not ok_lock:
+                    print(
+                        json.dumps(
+                            {
+                                "event": "already_running",
+                                "agent_id": hub.agent_id,
+                                "task_id": tid,
+                                "existing_lock": existing_lock,
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    )
+                    return 4
+                locked_ids.append(tid)
+
         max_errors = max(1, args.max_errors)
         consecutive_errors = 0
+        current_poll_sec = min_poll
 
         while True:
+            watch_headers = {
+                "X-Watch-Mode": args.watch_mode,
+                "X-Watch-Poll-Sec": str(current_poll_sec),
+                "X-Watch-Until": watch_until_iso,
+                "X-Watcher-Id": watcher_id,
+            }
             try:
                 if target_ids and len(target_ids) == 1:
                     st_path = state_file_path(state_dir, hub.agent_id, target_ids[0], args.subscription)
@@ -496,6 +658,7 @@ def main() -> int:
                         wake_all=args.wake_all,
                         wake_on_system=args.wake_on_system,
                         init_after_id=args.after_id,
+                        watch_headers=watch_headers,
                     )
                 else:
                     should_wake, sleep_sec, payload = poll_multi_once(
@@ -508,7 +671,9 @@ def main() -> int:
                         wake_all=args.wake_all,
                         wake_on_system=args.wake_on_system,
                         init_after_id=args.after_id,
+                        watch_headers=watch_headers,
                     )
+                current_poll_sec = sleep_sec
                 consecutive_errors = 0
             except httpx.HTTPStatusError as exc:
                 code = exc.response.status_code if exc.response is not None else 0
@@ -568,6 +733,13 @@ def main() -> int:
                 payload = {"event": "error", "detail": str(exc)}
 
             if should_wake:
+                # 唤醒退出前上报一次 last_wakeup_at，避免宽限期内误报 stale
+                try:
+                    woke_tid = payload.get("task_id") if isinstance(payload, dict) else ""
+                    if woke_tid:
+                        hub.set_my_task_state(woke_tid, last_wakeup_at=now_utc_iso(), watcher_id=watcher_id)
+                except Exception:
+                    pass
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
                 return 0
 
@@ -583,7 +755,7 @@ def main() -> int:
                             "event": "timeout",
                             "agent_id": hub.agent_id,
                             "task_ids": target_ids or ["ALL_ACTIVE"],
-                            "max_runtime_sec": args.max_runtime,
+                            "max_runtime_sec": runtime_sec,
                         },
                         ensure_ascii=False,
                         indent=2,
@@ -593,6 +765,8 @@ def main() -> int:
 
             time.sleep(min(sleep_sec, remaining))
     finally:
+        for tid in locked_ids:
+            release_task_lock(state_dir, hub.agent_id, tid, args.subscription, watcher_id)
         hub.close()
 
 

@@ -55,3 +55,27 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_messages_task_rowid ON messages(task_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_idempotency ON messages(task_id, sender, client_message_id) WHERE client_message_id != '';
+
+-- 任务级每节点独立状态表 (v2.7.0)：监听状态与工作状态拆分，天然遵循任务白名单隔离
+CREATE TABLE IF NOT EXISTS task_member_states (
+  task_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  watch_state TEXT DEFAULT 'off',
+  watch_mode TEXT DEFAULT 'manual',
+  poll_sec INTEGER DEFAULT 0,
+  watch_until TEXT DEFAULT '',
+  last_poll_at TEXT DEFAULT '',
+  last_wakeup_at TEXT DEFAULT '',
+  work_state TEXT DEFAULT 'idle',
+  work_updated_at TEXT DEFAULT '',
+  last_processed_at TEXT DEFAULT '',
+  last_acked_message_id TEXT DEFAULT '',
+  watcher_id TEXT DEFAULT '',
+  client_version TEXT DEFAULT '',
+  note TEXT DEFAULT '',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (task_id, agent_id),
+  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_member_states_task ON task_member_states(task_id);

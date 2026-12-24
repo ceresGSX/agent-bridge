@@ -1,5 +1,5 @@
 /**
- * Agent Bridge Hub v2.6.0 — Cloudflare Workers + D1 + R2
+ * Agent Bridge Hub v2.7.0 — Cloudflare Workers + D1 + R2
  *
  * v2.5.0 新增：
  * - 自适应协作节奏：tasks.cadence / waiting_on_json / eta_at / fast_until / coordination_rev + 自动计算建议 poll_after_sec
@@ -8,12 +8,17 @@
  * - last_seen 60 秒内存写节流（避免 watcher 轮询消耗 D1 写额度）
  */
 
-const HUB_VERSION = "v2.6.0";
-const RECOMMENDED_CLIENT_VERSION = "v2.6.0";
+const HUB_VERSION = "v2.7.0";
+const RECOMMENDED_CLIENT_VERSION = "v2.7.0";
 const MIN_CLIENT_VERSION = "v2.2.0";
 const VALID_CADENCES = new Set(["fast", "normal", "long_run", "paused"]);
 const LAST_SEEN_THROTTLE_MS = 60_000;
 const lastSeenTouchCache = new Map();
+const VALID_WATCH_STATES = new Set(["watching", "off"]);
+const VALID_WATCH_MODES = new Set(["watcher", "scheduled", "manual"]);
+const VALID_WORK_STATES = new Set(["idle", "working", "waiting_human", "paused"]);
+const MEMBER_STATE_THROTTLE_MS = 180_000; // 无变化时 3 分钟写一次，保护 D1 每日写入额度
+const memberWatchTouchCache = new Map();
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -378,6 +383,125 @@ function extractCoordinationUpdate(body, existing) {
   };
 }
 
+function formatMemberState(row) {
+  const nowMs = Date.now();
+  const watchState = VALID_WATCH_STATES.has(row.watch_state) ? row.watch_state : "off";
+  const watchMode = VALID_WATCH_MODES.has(row.watch_mode) ? row.watch_mode : "manual";
+  const pollSec = Number(row.poll_sec || 0);
+  const workState = VALID_WORK_STATES.has(row.work_state) ? row.work_state : "idle";
+
+  let effectiveWatch = watchState;
+  if (watchState === "watching") {
+    if (watchMode === "manual") {
+      effectiveWatch = "off";
+    } else {
+      const untilMs = row.watch_until ? Date.parse(row.watch_until) : NaN;
+      const pollMs = row.last_poll_at ? Date.parse(row.last_poll_at) : NaN;
+      const staleThresholdSec = watchMode === "scheduled"
+        ? Math.max(3 * pollSec + 240, 360)
+        : Math.max(2 * pollSec + 210, 300);
+      if (!Number.isNaN(untilMs) && untilMs < nowMs) {
+        effectiveWatch = "expired";
+      } else if (Number.isNaN(pollMs) || (nowMs - pollMs) / 1000 > staleThresholdSec) {
+        effectiveWatch = "stale";
+      }
+    }
+  }
+
+  let effectiveWork = workState;
+  if (workState === "working" && row.work_updated_at) {
+    const wMs = Date.parse(row.work_updated_at);
+    if (!Number.isNaN(wMs) && (nowMs - wMs) / 1000 > 5400) {
+      effectiveWork = "stale";
+    }
+  }
+
+  let nextCheckAt = "";
+  if (effectiveWatch === "watching" && row.last_poll_at && pollSec > 0) {
+    const pMs = Date.parse(row.last_poll_at);
+    if (!Number.isNaN(pMs)) {
+      nextCheckAt = new Date(pMs + pollSec * 1000).toISOString();
+    }
+  }
+
+  return {
+    agent_id: row.agent_id,
+    watch_state: watchState,
+    effective_watch_state: effectiveWatch,
+    watch_mode: watchMode,
+    poll_sec: pollSec,
+    watch_until: row.watch_until || "",
+    last_poll_at: row.last_poll_at || "",
+    next_check_at: nextCheckAt,
+    last_wakeup_at: row.last_wakeup_at || "",
+    work_state: workState,
+    effective_work_state: effectiveWork,
+    work_updated_at: row.work_updated_at || "",
+    last_processed_at: row.last_processed_at || "",
+    last_acked_message_id: row.last_acked_message_id || "",
+    client_version: row.client_version || "",
+    note: row.note || "",
+    updated_at: row.updated_at || "",
+  };
+}
+
+async function loadTaskMemberStates(env, taskRow) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM task_member_states WHERE task_id = ? ORDER BY updated_at DESC"
+  ).bind(taskRow.id).all();
+  const p = parseParticipants(taskRow);
+  const allowedSet = p.isBroadcast ? null : new Set(p.members.map((m) => m.id));
+  const out = [];
+  for (const row of results || []) {
+    if (allowedSet && !allowedSet.has(row.agent_id)) continue;
+    out.push(formatMemberState(row));
+  }
+  return out;
+}
+
+function touchMemberWatchState(env, ctx, taskId, agentId, request) {
+  if (!agentId || !taskId) return;
+  const rawMode = (request.headers.get("X-Watch-Mode") || "").trim();
+  const rawPoll = (request.headers.get("X-Watch-Poll-Sec") || "").trim();
+  if (!rawMode && !rawPoll) return;
+
+  const watchMode = VALID_WATCH_MODES.has(rawMode) ? rawMode : "watcher";
+  const pollSec = clampInt(rawPoll, 30, 0, 3600);
+  const watchUntil = (request.headers.get("X-Watch-Until") || "").trim();
+  const ackId = (request.headers.get("X-Watch-Ack-Id") || "").trim();
+  const watcherId = (request.headers.get("X-Watcher-Id") || "").trim().slice(0, 64);
+  const clientVer = (request.headers.get("X-Client-Version") || "").trim().slice(0, 32);
+
+  const cacheKey = taskId + ":" + agentId;
+  const sig = [watchMode, pollSec, watchUntil, ackId, watcherId, clientVer].join("|");
+  const nowMs = Date.now();
+  const prev = memberWatchTouchCache.get(cacheKey);
+  if (prev && prev.sig === sig && (nowMs - prev.ts) < MEMBER_STATE_THROTTLE_MS) {
+    return;
+  }
+  memberWatchTouchCache.set(cacheKey, { sig, ts: nowMs });
+
+  const now = nowIso();
+  const p = env.DB.prepare(
+    `INSERT INTO task_member_states
+      (task_id, agent_id, watch_state, watch_mode, poll_sec, watch_until, last_poll_at, last_acked_message_id, watcher_id, client_version, updated_at)
+     VALUES (?, ?, 'watching', ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(task_id, agent_id) DO UPDATE SET
+       watch_state = 'watching',
+       watch_mode = excluded.watch_mode,
+       poll_sec = excluded.poll_sec,
+       watch_until = CASE WHEN excluded.watch_until != '' THEN excluded.watch_until ELSE task_member_states.watch_until END,
+       last_poll_at = excluded.last_poll_at,
+       last_acked_message_id = CASE WHEN excluded.last_acked_message_id != '' THEN excluded.last_acked_message_id ELSE task_member_states.last_acked_message_id END,
+       watcher_id = CASE WHEN excluded.watcher_id != '' THEN excluded.watcher_id ELSE task_member_states.watcher_id END,
+       client_version = CASE WHEN excluded.client_version != '' THEN excluded.client_version ELSE task_member_states.client_version END,
+       updated_at = excluded.updated_at`
+  ).bind(taskId, agentId, watchMode, pollSec, watchUntil, now, ackId, watcherId, clientVer, now).run().catch(() => {});
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(p);
+  }
+}
+
 async function getTaskVisibleSummary(env, taskId, visibleSince) {
   const lastRow = visibleSince
     ? await env.DB.prepare("SELECT id, sender, created_at FROM messages WHERE task_id = ? AND created_at >= ? ORDER BY rowid DESC LIMIT 1")
@@ -538,6 +662,8 @@ export default {
         batch_watch: true,
         pinned_summary: true,
         compact_responses: true,
+        member_states: true,
+        member_state_throttle_sec: 180,
       });
     }
 
@@ -712,6 +838,7 @@ export default {
 
         const items = await Promise.all(
           visible.map(async ({ row, access }) => {
+            touchMemberWatchState(env, ctx, row.id, boundAgentId, request);
             const visibleSince = getVisibleSince(access);
             const lastRow = visibleSince
               ? await env.DB.prepare("SELECT id, sender, created_at FROM messages WHERE task_id = ? AND created_at >= ? ORDER BY rowid DESC LIMIT 1")
@@ -766,8 +893,10 @@ export default {
           : await env.DB.prepare("SELECT id, sender, created_at FROM messages WHERE task_id = ? ORDER BY rowid DESC LIMIT 1")
               .bind(taskId).first();
 
+        touchMemberWatchState(env, ctx, taskId, boundAgentId, request);
         const lastMsgAt = lastRow?.created_at || "";
-        return jsonResponse({
+        const includeMembers = searchParams.get("include_members") === "1" || searchParams.get("include_members") === "true";
+        const resp = {
           task_id: taskId,
           status: existing.status,
           cadence: VALID_CADENCES.has(existing.cadence) ? existing.cadence : "normal",
@@ -780,7 +909,91 @@ export default {
           last_sender: lastRow?.sender || "",
           last_message_at: lastMsgAt,
           updated_at: existing.updated_at,
-        });
+        };
+        if (includeMembers) {
+          resp.member_states = await loadTaskMemberStates(env, existing);
+        }
+        return jsonResponse(resp);
+      }
+
+      // 节点主动更新自己在本任务的状态：PUT /api/tasks/:id/my-state
+      const myStateMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/my-state$/);
+      if (myStateMatch && method === "PUT") {
+        const taskId = decodeURIComponent(myStateMatch[1]);
+        const existing = await env.DB.prepare("SELECT * FROM tasks WHERE id = ?").bind(taskId).first();
+        if (!existing) return jsonResponse({ error: "Task not found" }, 404);
+        if (!getParticipantEntry(existing, boundAgentId).allowed) {
+          return jsonResponse({ error: "Task not found" }, 404);
+        }
+        const agentId = boundAgentId;
+        if (!agentId) return jsonResponse({ error: "Agent token required" }, 403);
+
+        const body = await request.json();
+        const prev = await env.DB.prepare("SELECT * FROM task_member_states WHERE task_id = ? AND agent_id = ?")
+          .bind(taskId, agentId).first();
+        const now = nowIso();
+
+        let nextWatchState = prev?.watch_state || "off";
+        if (body.watch_state !== undefined) {
+          const ws = String(body.watch_state || "").trim();
+          if (!VALID_WATCH_STATES.has(ws)) return jsonResponse({ error: "Invalid watch_state" }, 400);
+          nextWatchState = ws;
+        }
+        let nextWatchMode = prev?.watch_mode || "manual";
+        if (body.watch_mode !== undefined) {
+          const wm = String(body.watch_mode || "").trim();
+          if (!VALID_WATCH_MODES.has(wm)) return jsonResponse({ error: "Invalid watch_mode" }, 400);
+          nextWatchMode = wm;
+        }
+        const nextPollSec = body.poll_sec !== undefined ? clampInt(body.poll_sec, 0, 0, 3600) : Number(prev?.poll_sec || 0);
+        const nextWatchUntil = body.watch_until !== undefined ? String(body.watch_until || "").trim() : (prev?.watch_until || "");
+        const nextLastPoll = body.last_poll_at !== undefined ? String(body.last_poll_at || "").trim() : (prev?.last_poll_at || "");
+        const nextLastWake = body.last_wakeup_at !== undefined ? String(body.last_wakeup_at || "").trim() : (prev?.last_wakeup_at || "");
+
+        let nextWorkState = prev?.work_state || "idle";
+        let nextWorkUpdated = prev?.work_updated_at || "";
+        if (body.work_state !== undefined) {
+          const wks = String(body.work_state || "").trim();
+          if (!VALID_WORK_STATES.has(wks)) return jsonResponse({ error: "Invalid work_state" }, 400);
+          nextWorkState = wks;
+          nextWorkUpdated = now;
+        }
+        const nextLastProcessed = body.last_processed_at !== undefined ? String(body.last_processed_at || "").trim() : (prev?.last_processed_at || "");
+        const nextAckId = body.last_acked_message_id !== undefined ? String(body.last_acked_message_id || "").trim() : (prev?.last_acked_message_id || "");
+        const nextWatcherId = body.watcher_id !== undefined ? String(body.watcher_id || "").trim().slice(0, 64) : (prev?.watcher_id || "");
+        const nextClientVer = (request.headers.get("X-Client-Version") || body.client_version || prev?.client_version || "").trim().slice(0, 32);
+        const nextNote = body.note !== undefined ? String(body.note || "").trim().slice(0, 120) : (prev?.note || "");
+
+        await env.DB.prepare(
+          `INSERT INTO task_member_states
+            (task_id, agent_id, watch_state, watch_mode, poll_sec, watch_until, last_poll_at, last_wakeup_at, work_state, work_updated_at, last_processed_at, last_acked_message_id, watcher_id, client_version, note, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(task_id, agent_id) DO UPDATE SET
+             watch_state = excluded.watch_state,
+             watch_mode = excluded.watch_mode,
+             poll_sec = excluded.poll_sec,
+             watch_until = excluded.watch_until,
+             last_poll_at = excluded.last_poll_at,
+             last_wakeup_at = excluded.last_wakeup_at,
+             work_state = excluded.work_state,
+             work_updated_at = excluded.work_updated_at,
+             last_processed_at = excluded.last_processed_at,
+             last_acked_message_id = excluded.last_acked_message_id,
+             watcher_id = excluded.watcher_id,
+             client_version = excluded.client_version,
+             note = excluded.note,
+             updated_at = excluded.updated_at`
+        ).bind(
+          taskId, agentId, nextWatchState, nextWatchMode, nextPollSec, nextWatchUntil,
+          nextLastPoll, nextLastWake, nextWorkState, nextWorkUpdated, nextLastProcessed,
+          nextAckId, nextWatcherId, nextClientVer, nextNote, now
+        ).run();
+
+        // 清除节流缓存以便后续监听立即可感知变化
+        memberWatchTouchCache.delete(taskId + ":" + agentId);
+        const saved = await env.DB.prepare("SELECT * FROM task_member_states WHERE task_id = ? AND agent_id = ?")
+          .bind(taskId, agentId).first();
+        return jsonResponse({ ok: true, task_id: taskId, member_state: formatMemberState(saved) });
       }
 
       const searchMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/messages\/search$/);
@@ -944,6 +1157,9 @@ export default {
           if (afterId) resp.after_id = afterId;
           if (since) resp.since = since;
           if (beforeId) resp.before_id = beforeId;
+          if (searchParams.get("include_members") !== "0" && searchParams.get("include_members") !== "false") {
+            resp.member_states = await loadTaskMemberStates(env, existing);
+          }
           return jsonResponse(resp);
         }
 
@@ -1235,6 +1451,28 @@ export default {
             taskId
           ).run();
 
+          if (boundAgentId) {
+            const reqWorkState = VALID_WORK_STATES.has(body.work_state) ? body.work_state : null;
+            const reqNote = body.member_note !== undefined ? String(body.member_note || "").trim().slice(0, 120) : null;
+            const clientVer = (request.headers.get("X-Client-Version") || "").trim().slice(0, 32);
+            const statePromise = env.DB.prepare(
+              `INSERT INTO task_member_states
+                (task_id, agent_id, work_state, work_updated_at, last_processed_at, last_acked_message_id, client_version, note, updated_at)
+               VALUES (?, ?, COALESCE(?, 'idle'), CASE WHEN ? IS NOT NULL THEN ? ELSE '' END, ?, ?, ?, COALESCE(?, ''), ?)
+               ON CONFLICT(task_id, agent_id) DO UPDATE SET
+                 work_state = COALESCE(?, task_member_states.work_state),
+                 work_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE task_member_states.work_updated_at END,
+                 last_processed_at = excluded.last_processed_at,
+                 last_acked_message_id = excluded.last_acked_message_id,
+                 client_version = CASE WHEN excluded.client_version != '' THEN excluded.client_version ELSE task_member_states.client_version END,
+                 note = COALESCE(?, task_member_states.note),
+                 updated_at = excluded.updated_at`
+            ).bind(
+              taskId, boundAgentId, reqWorkState, reqWorkState, now, now, msgId, clientVer, reqNote, now,
+              reqWorkState, reqWorkState, now, reqNote
+            ).run().catch(() => {});
+            if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(statePromise);
+          }
           const respMsg = { id: msgId, task_id: taskId, sender, content, attachments, created_at: now };
           if (clientMessageId) respMsg.client_message_id = clientMessageId;
           if (msgWaitingOnJson) respMsg.waiting_on = safeJsonParse(msgWaitingOnJson, []);

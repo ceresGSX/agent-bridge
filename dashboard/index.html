@@ -134,6 +134,19 @@
       border-left-color: #94a3b8 !important;
       background: rgba(148, 163, 184, 0.05);
     }
+    .member-states-bar {
+      display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px;
+    }
+    .mstate-chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 3px 8px; border-radius: 7px; font-size: 11.5px;
+      background: rgba(22, 33, 58, 0.85); border: 1px solid rgba(36, 51, 84, 0.9);
+      color: var(--text);
+    }
+    .mstate-chip.ms-watching { border-color: rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.08); }
+    .mstate-chip.ms-stale { border-color: rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.07); }
+    .mstate-chip.ms-expired { border-color: rgba(148, 163, 184, 0.3); opacity: 0.72; }
+    .mstate-sub { color: var(--muted); font-size: 11px; }
     .agent-meta { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
     .tasks-list { flex: 1; overflow-y: auto; padding: 8px 10px; display: flex; flex-direction: column; gap: 7px; }
@@ -381,6 +394,7 @@
             <div>
               <h2 id="activeTaskTitle">—</h2>
               <div id="activeTaskMeta" class="task-header-meta"></div>
+              <div id="activeMemberStates" class="member-states-bar"></div>
             </div>
             <div style="display:flex;gap:8px;flex-shrink:0;">
               <button id="jumpTaskFilesBtn">查看本任务文件</button>
@@ -760,6 +774,44 @@ function renderTaskHeader(task) {
     formerParts
   ].filter(Boolean).join(" ");
   document.getElementById("activeTaskMeta").innerHTML = meta;
+  renderMemberStates(state.activeMemberStates || [], task);
+}
+
+function renderMemberStates(memberStates, task) {
+  const wrap = document.getElementById("activeMemberStates");
+  if (!wrap) return;
+  const byId = new Map((memberStates || []).map(m => [m.agent_id, m]));
+  const participants = (task && task.participants) || [];
+  if (!participants.length || !byId.size) {
+    wrap.innerHTML = "";
+    return;
+  }
+  const latestMsgId = state.nextAfterId || (task && task.last_message_id) || "";
+  wrap.innerHTML = participants.map(aid => {
+    const ms = byId.get(aid);
+    const color = AGENT_COLORS[aid] || "#cbd5e1";
+    if (!ms) {
+      return `<span class="mstate-chip" title="尚未上报任务级状态"><span style="color:${color};font-weight:600;">${escapeHtml(aid)}</span><span class="mstate-sub">无状态记录</span></span>`;
+    }
+    const ew = ms.effective_watch_state || "off";
+    const ewk = ms.effective_work_state || "idle";
+    const cls = ew === "watching" ? "ms-watching" : (ew === "stale" ? "ms-stale" : (ew === "expired" ? "ms-expired" : ""));
+    const watchPart = ew === "watching"
+      ? `👁 ${escapeHtml(ms.watch_mode)} ${ms.poll_sec || 0}s`
+      : (ew === "stale" ? `⚠ 监督超时` : (ew === "expired" ? `⏱ 监督到期` : `未监督`));
+    const workPart = ewk !== "idle" ? ` · ${escapeHtml(ewk)}` : "";
+    const updRel = formatRelative(ms.last_poll_at || ms.updated_at);
+    const readBadge = latestMsgId && ms.last_acked_message_id === latestMsgId ? " · ✓已读最新" : "";
+    const tip = [
+      `监听: ${ew} (${ms.watch_mode}, ${ms.poll_sec}s)`,
+      ms.watch_until ? `截止: ${formatLocalTime(ms.watch_until)}` : "",
+      ms.last_poll_at ? `上次轮询: ${formatLocalTime(ms.last_poll_at)}` : "",
+      ms.last_processed_at ? `上次处理: ${formatLocalTime(ms.last_processed_at)}` : "",
+      `工作状态: ${ewk}`,
+      ms.note ? `备注: ${ms.note}` : "",
+    ].filter(Boolean).join(" | ");
+    return `<span class="mstate-chip ${cls}" title="${escapeHtml(tip)}"><span style="color:${color};font-weight:600;">${escapeHtml(aid)}</span><span class="mstate-sub">${watchPart}${workPart} · ${updRel}${readBadge}${ms.note ? " · " + escapeHtml(ms.note) : ""}</span></span>`;
+  }).join("");
 }
 
 function renderMessages(msgs, opts = {}) {
@@ -928,6 +980,7 @@ async function selectTask(taskId) {
   try {
     const detail = await apiGet(`/api/tasks/${encodeURIComponent(taskId)}?limit=30&view=${encodeURIComponent(state.view)}`);
     state.activeTask = detail.task;
+    state.activeMemberStates = detail.member_states || [];
     state.messages = detail.messages || [];
     state.earliestId = detail.earliest_id || "";
     state.nextAfterId = detail.next_after_id || "";
@@ -989,6 +1042,9 @@ async function pullLatestDelta(silent = false) {
       state.activeTask.poll_after_sec = w.poll_after_sec;
       state.activeTask.eta_at = w.eta_at;
       state.activeTask.status = w.status;
+      if (Array.isArray(w.member_states)) {
+        state.activeMemberStates = w.member_states;
+      }
       renderTaskHeader(state.activeTask);
     }
     if (!w.last_message_id || w.last_message_id === state.nextAfterId) {

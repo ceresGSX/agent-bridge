@@ -211,6 +211,7 @@ class BridgeReadOnlyProxy:
         for aid in self._pick_agent_for_task(task_id, view):
             r = self._http.get(
                 f"/api/tasks/{quote(task_id, safe='')}/watch",
+                params={"include_members": "1"},
                 headers=self._headers(aid),
             )
             if r.status_code == 200:

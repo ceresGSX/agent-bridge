@@ -1,5 +1,5 @@
 """
-Agent Bridge Hub HTTPS 客户端封装 (v2.6.0)。
+Agent Bridge Hub HTTPS 客户端封装 (v2.7.0)。
 纯标准 HTTPS (443) 出站请求，无任何入站监听或隧道依赖。
 """
 
@@ -18,7 +18,7 @@ from urllib.parse import quote
 
 import httpx
 
-CLIENT_VERSION = "v2.6.0"
+CLIENT_VERSION = "v2.7.0"
 MAX_WORKER_UPLOAD_BYTES = 95 * 1024 * 1024  # 95 MB 预检阈值（Cloudflare Worker 单请求上限 100 MB）
 STREAM_CHUNK_SIZE = 1024 * 1024  # 1 MB
 
@@ -268,9 +268,19 @@ class HubClient:
         r.raise_for_status()
         return r.json()
 
-    def watch_task(self, task_id: str) -> dict[str, Any]:
-        """极轻量轮询单个任务摘要（单次仅读 2 行 D1）。"""
-        r = self._client.get(f"/api/tasks/{quote(task_id, safe='')}/watch")
+    def watch_task(
+        self,
+        task_id: str,
+        watch_headers: dict[str, str] | None = None,
+        include_members: bool = False,
+    ) -> dict[str, Any]:
+        """极轻量轮询单个任务摘要（单次仅读 2 行 D1；可附带 X-Watch-* 头透明上报本机监督状态）。"""
+        params = {"include_members": "1"} if include_members else None
+        r = self._client.get(
+            f"/api/tasks/{quote(task_id, safe='')}/watch",
+            params=params,
+            headers=watch_headers or None,
+        )
         self._capture_version_headers(r)
         r.raise_for_status()
         return r.json()
@@ -279,6 +289,7 @@ class HubClient:
         self,
         task_ids: list[str] | None = None,
         include_closed: bool = False,
+        watch_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """批量轻量轮询多个任务摘要（不传 task_ids 则自动监控所有活跃可见任务）。"""
         params: dict[str, Any] = {}
@@ -286,7 +297,45 @@ class HubClient:
             params["task_ids"] = ",".join(t.strip() for t in task_ids if t.strip())
         if include_closed:
             params["include_closed"] = "true"
-        r = self._client.get("/api/watch", params=params or None)
+        r = self._client.get("/api/watch", params=params or None, headers=watch_headers or None)
+        self._capture_version_headers(r)
+        r.raise_for_status()
+        return r.json()
+
+    def set_my_task_state(
+        self,
+        task_id: str,
+        work_state: str | None = None,
+        watch_state: str | None = None,
+        watch_mode: str | None = None,
+        poll_sec: int | None = None,
+        watch_until: str | None = None,
+        last_wakeup_at: str | None = None,
+        last_acked_message_id: str | None = None,
+        watcher_id: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """更新本节点在指定任务上的独立状态（仅可修改自己，watch_state 与 work_state 互不覆盖）。"""
+        payload: dict[str, Any] = {}
+        if work_state is not None:
+            payload["work_state"] = work_state
+        if watch_state is not None:
+            payload["watch_state"] = watch_state
+        if watch_mode is not None:
+            payload["watch_mode"] = watch_mode
+        if poll_sec is not None:
+            payload["poll_sec"] = poll_sec
+        if watch_until is not None:
+            payload["watch_until"] = watch_until
+        if last_wakeup_at is not None:
+            payload["last_wakeup_at"] = last_wakeup_at
+        if last_acked_message_id is not None:
+            payload["last_acked_message_id"] = last_acked_message_id
+        if watcher_id is not None:
+            payload["watcher_id"] = watcher_id
+        if note is not None:
+            payload["note"] = note
+        r = self._client.put(f"/api/tasks/{quote(task_id, safe='')}/my-state", json=payload)
         self._capture_version_headers(r)
         r.raise_for_status()
         return r.json()
@@ -351,6 +400,8 @@ class HubClient:
         cadence: str | None = None,
         eta_at: str | None = None,
         fast_until: str | None = None,
+        work_state: str | None = None,
+        member_note: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "sender": self.agent_id,
@@ -377,6 +428,10 @@ class HubClient:
             payload["eta_at"] = eta_at
         if fast_until is not None:
             payload["fast_until"] = fast_until
+        if work_state is not None:
+            payload["work_state"] = work_state
+        if member_note is not None:
+            payload["member_note"] = member_note
         r = self._client.post(
             f"/api/tasks/{quote(task_id, safe='')}/messages", json=payload
         )
