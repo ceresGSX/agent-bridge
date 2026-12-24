@@ -165,7 +165,7 @@ def get_watch_plan(
     # 切勿对 sys.executable 做 .resolve()，避免 macOS/Linux .venv 符号链接丢失
     py_exe = sys.executable
     launcher_script = str((client_dir / "watch_launcher.py").resolve())
-    watcher_script = str((client_dir / "watch_task.py").resolve())
+    codex_runner_script = str((client_dir / "codex_watch_runner.py").resolve())
     cfg_arg = config_path or str((client_dir / "config.json").resolve())
 
     pending = local_state.get("pending_events") or []
@@ -205,24 +205,24 @@ def get_watch_plan(
                 "--wake-all",
             ]
         else:
-            action = "use_scheduled_or_external_exec"
-            mode = "scheduled"
+            action = "start_codex_external_runner"
+            mode = "external_exec"
             reason = (
-                "Codex CLI 交互窗口不支持后台进程退出自动唤醒原回合；请使用外层零 Token watcher + "
-                "codex exec --ephemeral，或按本机定时心跳兜底并附带下方的分级授权模板。"
+                "Codex CLI 交互窗口不支持后台进程退出自动唤醒原回合；请直接运行官方开箱即用的 "
+                "codex_watch_runner.py（内层复用 watch_launcher.py 享受 ACTIVE 热切与防孤儿，命中后自动调用 codex exec --ephemeral 并 --ack 确认）。"
             )
             command_argv = [
                 py_exe,
-                watcher_script,
+                codex_runner_script,
                 "--config",
                 cfg_arg,
                 "--task-id",
                 task_id,
                 "--subscription",
                 subscription,
-                "--watch-mode",
-                "scheduled",
-                "--once",
+                "--max-runtime",
+                str(recommended_runtime_sec),
+                "--wake-all",
             ]
 
     return {

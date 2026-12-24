@@ -118,6 +118,25 @@ def _start_mock_hub(state: _MockHubState) -> tuple[socketserver.TCPServer, int]:
                 return
             self._send(404, {"error": "not found"})
 
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            if self.path == "/api/tasks/t-hot/messages":
+                msg = {
+                    "id": f"reply-{len(state.messages) + 1}",
+                    "task_id": "t-hot",
+                    "sender": "tester-agy",
+                    "content": body.get("content", ""),
+                    "waiting_on": body.get("waiting_on", []),
+                    "client_message_id": body.get("client_message_id", ""),
+                    "created_at": "2026-12-24T10:05:00Z",
+                }
+                with state.lock:
+                    state.messages.append(msg)
+                self._send(201, {"message": msg, "coordination_rev": 2})
+                return
+            self._send(404, {"error": "not found"})
+
         def do_PUT(self):
             length = int(self.headers.get("Content-Length") or 0)
             if length:
@@ -141,6 +160,8 @@ def _copy_client_to_tmp(dst: Path, hub_url: str) -> Path:
         "mcp_core.py",
         "mcp_server.py",
         "activate.py",
+        "codex_watch_runner.py",
+        "codex_watch_schema.json",
     ):
         shutil.copy2(CLIENT_DIR / name, dst / name)
     cfg = {
@@ -158,7 +179,15 @@ def main() -> int:
     print("=== Agent Bridge v2.8.0 Hot-Reload Acceptance Tests ===")
 
     # 0. Compile check & strict boolean direct_reply check
-    for name in ("runtime_versions.py", "activate.py", "mcp_core.py", "mcp_server.py", "watch_launcher.py", "watch_task.py"):
+    for name in (
+        "runtime_versions.py",
+        "activate.py",
+        "mcp_core.py",
+        "mcp_server.py",
+        "watch_launcher.py",
+        "watch_task.py",
+        "codex_watch_runner.py",
+    ):
         py_compile.compile(str(CLIENT_DIR / name), doraise=True)
     assert_true(True, "py_compile all v2.8.0 scripts")
 
@@ -370,6 +399,73 @@ def main() -> int:
             p_cb = subprocess.run(launcher_cmd, capture_output=True, text=True, timeout=15, check=False)
             assert_eq(p_cb.returncode, 3, "Case 6: rapid 75 reload loop trips circuit breaker (exit 3)")
             assert_true("reload_circuit_open" in p_cb.stdout, "Case 6: circuit breaker outputs reload_circuit_open JSON")
+
+            # === Case 7: Official codex_watch_runner.py end-to-end (wake -> codex stub -> idempotent post -> --ack) ===
+            runtime_versions.write_active_atomic(tclient, v2_id, "v2.8.0", v1_id)
+            with mock_state.lock:
+                mock_state.messages.append(
+                    {
+                        "id": "msg-for-codex-1",
+                        "task_id": "t-hot",
+                        "sender": "hpc-cc",
+                        "content": "please review codex runner",
+                        "waiting_on": ["tester-agy"],
+                        "created_at": "2026-12-24T10:02:00Z",
+                    }
+                )
+            stub_code = (
+                "import json, sys; "
+                "out = {'should_reply': True, 'reply': 'codex runner verified!', 'waiting_on': [], 'ack_up_to': 'msg-for-codex-1'}; "
+                "open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(out))"
+            )
+            stub_cmd_json = json.dumps([sys.executable, "-c", stub_code, "{output_file}"])
+            p_codex = subprocess.run(
+                [
+                    sys.executable,
+                    str(tclient / "codex_watch_runner.py"),
+                    "--client-dir",
+                    str(tclient),
+                    "--config",
+                    str(cfg_path),
+                    "--task-id",
+                    "t-hot",
+                    "--state-dir",
+                    str(state_dir),
+                    "--min-poll",
+                    "5",
+                    "--wake-all",
+                    "--once",
+                    "--codex-cmd-json",
+                    stub_cmd_json,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            assert_eq(p_codex.returncode, 0, "Case 7: codex_watch_runner.py --once exits 0 cleanly")
+            codex_res = json.loads(p_codex.stdout.strip().splitlines()[-1])
+            assert_eq(codex_res.get("event"), "codex_handled", "Case 7: codex_handled event emitted")
+            assert_eq(codex_res.get("replied"), True, "Case 7: Codex runner posted reply to Hub")
+            assert_eq(codex_res["ack_result"]["acked_after_id"], "msg-for-codex-1", "Case 7: --ack advanced cursor to msg-for-codex-1")
+            assert_eq(codex_res["ack_result"]["remaining_pending"], 0, "Case 7: pending_events cleared cleanly")
+
+            # Verify get_watch_plan for codex returns codex_watch_runner.py
+            cfg_codex = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_codex["agent_id"] = "demo-codex"
+            hub_codex = mcp_server.hub_api.HubClient(cfg_codex)
+            try:
+                plan_codex = mcp_core.get_watch_plan(
+                    hub=hub_codex,
+                    client_dir=tclient,
+                    config_path=str(cfg_path),
+                    watch_task_mod=watch_task,
+                    task_id="t-hot",
+                )
+                assert_eq(plan_codex["action"], "start_codex_external_runner", "Case 7b: get_watch_plan for codex -> start_codex_external_runner")
+                assert_true(plan_codex["command_argv"][1].endswith("codex_watch_runner.py"), "Case 7b: command_argv points to codex_watch_runner.py")
+            finally:
+                hub_codex.close()
 
         print("ALL v2.8.0 HOT-RELOAD ACCEPTANCE TESTS PASSED!")
         return 0

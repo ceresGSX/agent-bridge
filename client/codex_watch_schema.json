@@ -1,0 +1,24 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["should_reply", "reply", "waiting_on", "ack_up_to"],
+  "properties": {
+    "should_reply": {
+      "type": "boolean",
+      "description": "Whether a reply should be posted to the task channel."
+    },
+    "reply": {
+      "type": "string",
+      "description": "Reply text to post when should_reply is true (empty string if false)."
+    },
+    "waiting_on": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Agent IDs expected to respond (empty list [] for pure notifications)."
+    },
+    "ack_up_to": {
+      "type": "string",
+      "description": "Exact message ID processed up to (usually suggested_ack_id from wake payload)."
+    }
+  }
+}

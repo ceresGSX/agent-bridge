@@ -19,7 +19,14 @@ from typing import Any
 
 ACTIVE_FILENAME = "ACTIVE"
 VERSIONS_DIRNAME = "versions"
-CORE_MODULES = ("runtime_versions.py", "hub_api.py", "watch_task.py", "mcp_core.py")
+CORE_MODULES = (
+    "runtime_versions.py",
+    "hub_api.py",
+    "watch_task.py",
+    "mcp_core.py",
+    "codex_watch_runner.py",
+    "codex_watch_schema.json",
+)
 
 
 def now_utc_iso() -> str:
