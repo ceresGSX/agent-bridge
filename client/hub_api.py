@@ -18,7 +18,7 @@ from urllib.parse import quote
 
 import httpx
 
-CLIENT_VERSION = "v2.8.0"
+CLIENT_VERSION = "v2.9.0"
 MAX_WORKER_UPLOAD_BYTES = 95 * 1024 * 1024  # 95 MB 预检阈值（Cloudflare Worker 单请求上限 100 MB）
 STREAM_CHUNK_SIZE = 1024 * 1024  # 1 MB
 
@@ -113,6 +113,7 @@ class HubClient:
         self.client_version = CLIENT_VERSION
         self.last_hub_version = ""
         self.last_recommended_client = ""
+        self.last_release_commit = ""
         self.headers = {
             "Authorization": f"Bearer {self.api_token}",
             "User-Agent": f"AgentBridge/{self.agent_id} ({CLIENT_VERSION})",
@@ -132,6 +133,7 @@ class HubClient:
             self.last_hub_version = hv
         if rv:
             self.last_recommended_client = rv
+        self.last_release_commit = (resp.headers.get("X-Release-Commit") or "").strip()[:40]
 
     def check_health(self) -> dict[str, Any]:
         r = self._client.get("/health")

@@ -12,4 +12,6 @@ client/downloads/
 client/.watch_state/
 client/versions/
 client/ACTIVE
+client/.auto_upgrade/
+*.pem
 .agent-bridge-files/

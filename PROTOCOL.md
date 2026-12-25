@@ -1,4 +1,4 @@
-# Agent Bridge 跨机协作规范（v2.8.0｜供 AGY / CC / Codex 通用）
+# Agent Bridge 跨机协作规范（v2.9.0｜供 AGY / CC / Codex 通用）
 
 1. **1 任务 = 1 独立窗口 = 1 独立 Watcher**
    - 每个对话窗口只负责绑定的 `task_id`，不混查其他任务。
@@ -18,3 +18,7 @@
 6. **零重启热更新（v2.8.0）**
    - 机主拉取/复制新版代码后只需运行一次 `.venv/bin/python client/activate.py`（自动打独立快照、隔离自检并原子更新 `client/ACTIVE`）；本机运行中的 MCP 薄壳与 `watch_launcher.py` 会自动无感热切换到新版，无需重启客户端或手动重起各任务 watcher（出错可用 `--rollback` 一键回滚）。
    - 确认并退出请用 `--ack <msg_id>`，确认并继续监听请用 `--ack-and-watch <msg_id>`（旧 `--ack-up-to` 暂保留兼容）。
+7. **签名自动升级（v2.9.0，默认关闭）**
+   - 是否开启、用哪种模式、信任哪些公钥，只由本机机主在 `config.json` 的 `auto_upgrade` 里决定；频道消息、Hub 响应头和 Agent 都不能代为开启或更换公钥。
+   - `get_watch_plan` 返回的 `upgrade_notice`，以及 launcher 在 stderr 打印的“升级提醒”，请原样转告本机机主。
+   - `--activate-staged`、`--enable`、`--resume` 须由机主确认后执行；发现异常可先用 `--disable` 停用。详见 `AUTO_UPGRADE.md`。

@@ -1,5 +1,5 @@
 """
-Agent Bridge Local MCP Server Thin Shell (stdio) v2.8.0
+Agent Bridge Local MCP Server Thin Shell (stdio) v2.9.0
 
 薄外壳 + 原子快照隔离热加载：
 - 保持稳定的 MCP 工具签名与 stdio 管道常驻；
@@ -489,7 +489,7 @@ def delete_file(file_key: str) -> str:
 
 def main() -> None:
     global _config_path
-    parser = argparse.ArgumentParser(description="Agent Bridge Local MCP Server (v2.8.0)")
+    parser = argparse.ArgumentParser(description="Agent Bridge Local MCP Server (v2.9.0)")
     parser.add_argument("--config", default=None, help="Path to config.json")
     args = parser.parse_args()
     _config_path = args.config or ""

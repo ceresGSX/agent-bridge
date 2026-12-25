@@ -1,5 +1,5 @@
 """
-Agent Bridge Atomic Version Activator (v2.8.0)
+Agent Bridge Atomic Version Activator (v2.9.0)
 
 用法（机主拉取/复制新版代码后显式执行一次）：
     .venv/bin/python client/activate.py
@@ -17,9 +17,11 @@ Agent Bridge Atomic Version Activator (v2.8.0)
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +36,22 @@ from runtime_versions import (
 
 CLIENT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = CLIENT_DIR.parent
+
+
+try:
+    import auto_updater
+except ImportError:  # 旧安装只复制了部分文件
+    auto_updater = None  # type: ignore[assignment]
+
+
+def _update_lock(client_dir: Path):
+    """手动激活/回滚与自动升级共用一把锁。"""
+    return auto_updater.file_lock(client_dir) if auto_updater else contextlib.nullcontext()
+
+
+def _source_version(client_dir: Path) -> tuple[int, ...]:
+    m = re.search(r'^CLIENT_VERSION = "v?(\d+)\.(\d+)\.(\d+)', (client_dir / "hub_api.py").read_text(encoding="utf-8"), re.M)
+    return tuple(int(x) for x in m.groups()) if m else ()
 
 
 def _compute_snapshot_hash(client_dir: Path) -> str:
@@ -102,8 +120,22 @@ def _self_check_snapshot(snap_dir: Path) -> tuple[bool, str, str]:
         return False, "", f"自检输出解析失败: {exc} ({proc.stdout!r})"
 
 
-def activate_current(client_dir: Path, keep_old: int = 5) -> dict:
+def activate_current(client_dir: Path, keep_old: int = 5, force: bool = False) -> dict:
+    with _update_lock(client_dir):
+        return _activate_current(client_dir, keep_old, force)
+
+
+def _activate_current(client_dir: Path, keep_old: int, force: bool) -> dict:
     prev = read_active_snapshot(client_dir)
+    # 自动升级只更新快照，不改 client/ 下的源码：直接重跑本脚本会把版本退回源码版
+    active_ver = tuple(int(x) for x in re.findall(r"\d+", prev["client_version"])[:3]) if prev else ()
+    src_ver = _source_version(client_dir)
+    if not force and src_ver and active_ver and src_ver < active_ver:
+        return {
+            "ok": False,
+            "error": f"client/ 源码版本低于当前运行的 {prev['client_version']}，已拒绝降级；请先更新源码，确要降级请加 --force",
+            "active_version_id": prev["version_id"],
+        }
     prev_id = prev["version_id"] if prev else ""
 
     snap_hash = _compute_snapshot_hash(client_dir)
@@ -142,8 +174,12 @@ def activate_current(client_dir: Path, keep_old: int = 5) -> dict:
         # 清理过旧快照（始终保留当前与上一版本；若旧快照内出现核心模块/__pycache__之外的文件则拒绝删除，防误删数据）
         allowed_entries = set(CORE_MODULES) | {"__pycache__"}
         skipped_cleanup: list[str] = []
-        dirs = sorted([d for d in vroot.iterdir() if d.is_dir()], key=lambda p: p.name, reverse=True)
+        dirs = sorted(
+            [d for d in vroot.iterdir() if d.is_dir() and not d.name.startswith(".")], key=lambda p: p.name, reverse=True
+        )
         protected = {ver_id, prev_id}
+        if auto_updater:
+            protected |= auto_updater.protected_versions(client_dir)
         kept = 0
         for d in dirs:
             if d.name in protected:
@@ -177,6 +213,11 @@ def activate_current(client_dir: Path, keep_old: int = 5) -> dict:
 
 
 def rollback_active(client_dir: Path) -> dict:
+    with _update_lock(client_dir):
+        return _rollback_active(client_dir)
+
+
+def _rollback_active(client_dir: Path) -> dict:
     cur = read_active_snapshot(client_dir)
     if not cur or not cur.get("previous_version_id"):
         return {"ok": False, "error": "没有可回滚的 previous_version_id"}
@@ -191,22 +232,23 @@ def rollback_active(client_dir: Path) -> dict:
         client_dir,
         version_id=target_id,
         client_version=cver,
-        previous_version_id=cur["version_id"],
+        previous_version_id="",  # 单向回滚：再执行一次不会换回坏版本
     )
     return {
         "ok": True,
         "event": "rolled_back",
         "version_id": target_id,
         "client_version": cver,
-        "previous_version_id": cur["version_id"],
+        "rolled_back_from": cur["version_id"],
     }
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Agent Bridge v2.8.0 Atomic Version Activator")
+    parser = argparse.ArgumentParser(description="Agent Bridge v2.9.0 Atomic Version Activator")
     parser.add_argument("--client-dir", default=str(CLIENT_DIR), help="Path to client/ directory")
     parser.add_argument("--status", action="store_true", help="Show current ACTIVE snapshot status")
     parser.add_argument("--rollback", action="store_true", help="Roll back ACTIVE to previous snapshot")
+    parser.add_argument("--force", action="store_true", help="Allow activating a source version older than ACTIVE")
     args = parser.parse_args()
 
     cdir = Path(args.client_dir).resolve()
@@ -232,7 +274,7 @@ def main() -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
-    res = activate_current(cdir)
+    res = activate_current(cdir, force=args.force)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res.get("ok") else 1
 

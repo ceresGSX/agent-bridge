@@ -23,5 +23,11 @@
     "valid_until": "",
     "direct_reply": false,
     "tasks": {}
+  },
+  "auto_upgrade": {
+    "mode": "off",
+    "public_keys": [],
+    "check_interval_hours": 6,
+    "min_age_hours": 24
   }
 }

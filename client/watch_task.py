@@ -35,6 +35,36 @@ import httpx
 from hub_api import CLIENT_VERSION, HubClient, load_config
 import runtime_versions
 
+HEALTH_ENV = "AGENT_BRIDGE_HEALTH_FILE"
+
+
+def _report_health(version_id: str, payload: dict[str, Any], hub: HubClient, last: str) -> str:
+    """
+    向外层 launcher 报告“已成功轮询 Hub”。这是外壳与快照之间的稳定约定，后续版本必须保留：
+    缺少它，新版会被判定为没有成功轮询而回滚。replay_pending 没有访问 Hub，不算轮询。
+    """
+    path = os.environ.get(HEALTH_ENV)
+    if not path:
+        return last
+    rec = json.dumps(
+        {
+            "version_id": version_id,
+            "polled": payload.get("event") != "replay_pending",
+            "recommended_client": hub.last_recommended_client,
+            "release_commit": hub.last_release_commit,
+        },
+        sort_keys=True,
+    )
+    if rec != last:
+        try:
+            tmp = Path(f"{path}.tmp")
+            tmp.write_text(rec, encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            return last
+    return rec
+
+
 def _default_client_dir() -> Path:
     here = Path(__file__).resolve().parent
     if here.parent.name == "versions":
@@ -740,6 +770,7 @@ def main() -> int:
         current_poll_sec = min_poll
         initial_active_ver = args.active_version or runtime_versions.resolve_code_dir(client_dir)[0]
         parent_pid = int(args.parent_pid or 0)
+        health_rec = ""
 
         while True:
             if not _is_parent_alive(parent_pid):
@@ -781,6 +812,7 @@ def main() -> int:
                     )
                 current_poll_sec = sleep_sec
                 consecutive_errors = 0
+                health_rec = _report_health(initial_active_ver, payload, hub, health_rec)
             except httpx.HTTPStatusError as exc:
                 code = exc.response.status_code if exc.response is not None else 0
                 if code in (401, 403):

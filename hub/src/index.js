@@ -10,6 +10,8 @@
 
 const HUB_VERSION = "v2.7.3";
 const RECOMMENDED_CLIENT_VERSION = "v2.7.3";
+// 可选：已签名发布的代码 commit。只提示客户端提前检查，客户端仍以本机公钥验签为准。
+const RELEASE_COMMIT = "";
 const MIN_CLIENT_VERSION = "v2.2.0";
 const VALID_CADENCES = new Set(["fast", "normal", "long_run", "paused"]);
 const LAST_SEEN_THROTTLE_MS = 60_000;
@@ -28,6 +30,7 @@ function jsonResponse(data, status = 200) {
       "Cache-Control": "no-store",
       "X-Hub-Version": HUB_VERSION,
       "X-Recommended-Client": RECOMMENDED_CLIENT_VERSION,
+      ...(RELEASE_COMMIT ? { "X-Release-Commit": RELEASE_COMMIT } : {}),
     },
   });
 }
