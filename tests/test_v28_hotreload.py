@@ -31,7 +31,7 @@ sys.path.insert(0, str(CLIENT_DIR))
 
 import activate
 import mcp_core
-import mcp_server
+import hub_api
 import runtime_versions
 import watch_task
 
@@ -159,6 +159,7 @@ def _copy_client_to_tmp(dst: Path, hub_url: str) -> Path:
         "watch_launcher.py",
         "mcp_core.py",
         "mcp_server.py",
+        "mcp_shell.py",
         "activate.py",
         "codex_watch_runner.py",
         "codex_watch_schema.json",
@@ -184,6 +185,7 @@ def main() -> int:
         "activate.py",
         "mcp_core.py",
         "mcp_server.py",
+        "mcp_shell.py",
         "watch_launcher.py",
         "watch_task.py",
         "codex_watch_runner.py",
@@ -208,21 +210,11 @@ def main() -> int:
             assert_eq(res_v1.get("ok"), True, "activate.py creates initial ACTIVE snapshot")
             v1_id = res_v1["version_id"]
 
-            # Use a fresh _HotReloadManager pointed at tclient
-            mgr = mcp_server._HotReloadManager(tclient)
-            rt1, warn1 = mgr.acquire(str(cfg_path))
-            assert_eq(rt1.version_id, v1_id, "MCP shell loads initial ACTIVE snapshot")
-            assert_eq(warn1, "", "no reload warning on clean load")
-            mgr.release(rt1)
-
+            # MCP 换版与坏快照保活见 test_v210_frozen_shell.py
             # === Case 1: Half-updated source files without running activate.py ===
             # Corrupt hub_api.py in source directory (simulating half-completed git pull)
             orig_hub_src = (tclient / "hub_api.py").read_text(encoding="utf-8")
             (tclient / "hub_api.py").write_text("def broken(:\n", encoding="utf-8")
-            rt1_still, warn_half = mgr.acquire(str(cfg_path))
-            assert_eq(rt1_still.version_id, v1_id, "Case 1: half-updated source ignored while ACTIVE unchanged")
-            assert_eq(warn_half, "", "Case 1: zero warning when ACTIVE unchanged")
-            mgr.release(rt1_still)
 
             # activate.py must reject broken syntax
             res_bad_syntax = activate.activate_current(tclient)
@@ -239,17 +231,6 @@ def main() -> int:
             assert_eq(res_bad_imp.get("ok"), False, "Case 2: activate.py rejects valid-syntax ImportError snapshot")
             assert_eq(runtime_versions.read_active_snapshot(tclient)["version_id"], v1_id, "Case 2: ACTIVE unchanged")
 
-            # Even if ACTIVE is manually forced to a broken snapshot, MCP keeps old runtime alive & warns!
-            broken_dir = tclient / "versions" / "forced-broken-snap"
-            shutil.copytree(tclient / "versions" / v1_id, broken_dir)
-            (broken_dir / "mcp_core.py").write_text("import nonexistent_pkg_xyz_999\n", encoding="utf-8")
-            runtime_versions.write_active_atomic(tclient, "forced-broken-snap", "v2.8.0", v1_id)
-
-            rt_fallback, warn_imp = mgr.acquire(str(cfg_path))
-            assert_eq(rt_fallback.version_id, v1_id, "Case 2: MCP keeps old runtime alive when forced ACTIVE fails import")
-            assert_true("热加载快照" in warn_imp, "Case 2: MCP surfaces reload warning without crashing")
-            mgr.release(rt_fallback)
-
             # Restore clean source and activate clean v2 snapshot
             (tclient / "mcp_core.py").write_text(orig_mc_src, encoding="utf-8")
             runtime_versions.write_active_atomic(tclient, v1_id, "v2.8.0", "")
@@ -259,12 +240,6 @@ def main() -> int:
             assert_eq(res_v2.get("ok"), True, "Case 2b: clean v2 snapshot activated")
             v2_id = res_v2["version_id"]
             assert_true(v2_id != v1_id, "Case 2b: v2_id != v1_id")
-
-            # Verify in-flight safety: hold rt_old while switching to v2, ensure old hub closes only after release
-            rt_v2, warn_v2 = mgr.acquire(str(cfg_path))
-            assert_eq(rt_v2.version_id, v2_id, "Case 2b: MCP hot-switched cleanly to v2 without restart")
-            assert_eq(warn_v2, "", "Case 2b: no warning after clean switch")
-            mgr.release(rt_v2)
 
             # === Case 3: Normal stop AND forced kill of watch_launcher -> zero orphan child & zero stale lock ===
             state_dir = tclient / ".watch_state"
@@ -737,21 +712,21 @@ def main() -> int:
             lk_nosd = wait_for_lock()
             assert_true(lk_nosd is not None, "Case 8a (Blocking 1): launcher without --state-dir writes lock to client/.watch_state")
             # get_watch_plan must see this live lock as already_watching!
-            rt_chk, _ = mgr.acquire(str(cfg_path))
+            hub_chk = hub_api.HubClient(hub_api.load_config(str(cfg_path)), client_dir=tclient)
             try:
-                plan_seen = rt_chk.mcp_core_mod.get_watch_plan(
-                    hub=rt_chk.hub,
+                plan_seen = mcp_core.get_watch_plan(
+                    hub=hub_chk,
                     client_dir=tclient,
                     config_path=str(cfg_path),
-                    watch_task_mod=rt_chk.watch_task_mod,
+                    watch_task_mod=watch_task,
                     task_id="t-hot",
                 )
                 assert_eq(plan_seen["action"], "already_watching", "Case 8a (Blocking 1): get_watch_plan sees launcher lock without --state-dir")
                 # 8b (Blocking 2): snapshot-loaded HubClient._downloads_root() MUST resolve to tclient/downloads, NOT versions/<id>/downloads
-                dl_root = rt_chk.hub._downloads_root()
+                dl_root = hub_chk._downloads_root()
                 assert_eq(dl_root, (tclient / "downloads").resolve(), "Case 8b (Blocking 2): snapshot HubClient downloads_dir anchored to client/downloads")
             finally:
-                mgr.release(rt_chk)
+                hub_chk.close()
             p_nosd.terminate()
             rc_term = p_nosd.wait(timeout=8)
             assert_true(rc_term != 0, "Case 8a: launcher stop signal returns non-zero exit code (not confused with wake 0)")
@@ -768,7 +743,7 @@ def main() -> int:
             # Verify get_watch_plan for codex returns codex_watch_runner.py
             cfg_codex = json.loads(cfg_path.read_text(encoding="utf-8"))
             cfg_codex["agent_id"] = "demo-codex"
-            hub_codex = mcp_server.hub_api.HubClient(cfg_codex, client_dir=tclient)
+            hub_codex = hub_api.HubClient(cfg_codex, client_dir=tclient)
             try:
                 plan_codex = mcp_core.get_watch_plan(
                     hub=hub_codex,

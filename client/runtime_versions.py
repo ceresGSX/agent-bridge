@@ -24,6 +24,7 @@ CORE_MODULES = (
     "hub_api.py",
     "watch_task.py",
     "mcp_core.py",
+    "mcp_shell.py",
     "codex_watch_runner.py",
     "codex_watch_schema.json",
 )

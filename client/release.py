@@ -1,5 +1,5 @@
 """
-Agent Bridge Release Signer (v2.9.0) —— 只由发布机主在自己的电脑上运行。
+Agent Bridge Release Signer (v2.10.0) —— 只由发布机主在自己的电脑上运行。
 
     python client/release.py keygen --out ~/agent-bridge-release-key.pem
     python client/release.py sign --key ~/agent-bridge-release-key.pem --commit <40位> --version v2.9.1 --seq 2
@@ -84,7 +84,7 @@ def public_hex(key: Any) -> str:
 
 def build_manifest(
     repo: Path, commit: str, version: str, seq: int, expires_days: int, hot_reloadable: bool | None,
-    previous: dict[str, Any] | None, now: datetime.datetime | None = None,
+    previous: dict[str, Any] | None, now: datetime.datetime | None = None, allow_shell_change: bool = False,
 ) -> dict[str, Any]:
     now = (now or au.utc_now()).replace(microsecond=0)
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -116,6 +116,9 @@ def build_manifest(
         diff = _git(repo, "diff", "--name-only", previous["code_commit"], commit, "--",
                     *[f"client/{n}" for n in au.SHELL_FILES]).decode().split()
         shell_changed = [Path(p).name for p in diff]
+        if shell_changed and not allow_shell_change:
+            raise ReleaseError(f"外壳文件有改动: {', '.join(shell_changed)}。这会要求每位机主手动升级一次；"
+                               "请先考虑改到快照模块里，确有必要再加 --allow-shell-change")
     if hot_reloadable is None:
         hot_reloadable = previous is not None and not shell_changed
     elif hot_reloadable and shell_changed:
@@ -151,7 +154,7 @@ def _ask_tty(prompt: str) -> str:
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Agent Bridge Release Signer (v2.9.0)")
+    p = argparse.ArgumentParser(description="Agent Bridge Release Signer (v2.10.0)")
     p.add_argument("--repo", default=str(CLIENT_DIR.parent), help="Git 仓库根目录")
     sub = p.add_subparsers(dest="cmd", required=True)
     k = sub.add_parser("keygen")
@@ -164,6 +167,7 @@ def main() -> int:
     s.add_argument("--expires-days", type=int, default=60)
     s.add_argument("--hot-reloadable", choices=("auto", "true", "false"), default="auto",
                    help="auto：与上一版清单相比外壳文件无改动才标为 true；首次发布为 false")
+    s.add_argument("--allow-shell-change", action="store_true", help="确认本次必须改外壳，所有机主都要手动升级一次")
     v = sub.add_parser("verify")
     v.add_argument("--public-key", required=True, action="append")
     args = p.parse_args()
@@ -186,7 +190,8 @@ def main() -> int:
 
                 previous = json.loads(path.read_text(encoding="ascii"))
             hot = {"auto": None, "true": True, "false": False}[args.hot_reloadable]
-            m = build_manifest(repo, args.commit, args.version, args.seq, args.expires_days, hot, previous)
+            m = build_manifest(repo, args.commit, args.version, args.seq, args.expires_days, hot, previous,
+                               allow_shell_change=args.allow_shell_change)
             print(f"即将签发 {m['version']} seq={m['release_seq']} commit={m['code_commit']}\n"
                   f"可热切={m['hot_reloadable']} 有效至 {m['expires_at']}", file=sys.stderr)
             raw = sign_manifest(m, load_key(Path(args.key), _ask_tty("私钥口令（确认签发）: ")))

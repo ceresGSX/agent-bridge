@@ -1,7 +1,7 @@
 """
-Agent Bridge MCP Core Business Logic (v2.9.0)
+Agent Bridge MCP Core Business Logic (v2.10.0)
 
-本模块由薄外壳 mcp_server.py 按 client/ACTIVE 原子快照隔离加载：
+本模块由 mcp_shell.py 按 client/ACTIVE 原子快照隔离加载：
 - 机主执行 activate.py 切换 ACTIVE 后，下一次工具调用自动热切换至新快照，无需重启宿主客户端；
 - 无全局单例污染，所有工具通过显式传入 (hub, client_dir, config_path) 运行。
 """
@@ -257,7 +257,9 @@ def _upgrade_notice(client_dir: Path) -> dict[str, Any] | None:
     """读取 auto_updater 留给机主的提醒。只读文件，不在 MCP 调用里联网。"""
     try:
         d = json.loads((client_dir / ".auto_upgrade" / "notice.json").read_text(encoding="utf-8"))
-        return {k: str(d.get(k) or "") for k in ("at", "kind", "message")} if d.get("message") else None
+        if not d.get("message") or d.get("kind") in ("trial", "upgraded", "rolled_back"):
+            return None  # 不需要机主处理的结果不打扰
+        return {k: str(d.get(k) or "") for k in ("at", "kind", "message")}
     except (OSError, ValueError, AttributeError):
         return None
 

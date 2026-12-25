@@ -1,5 +1,5 @@
 """
-Agent Bridge Atomic Version Activator (v2.9.0)
+Agent Bridge Atomic Version Activator (v2.10.0)
 
 用法（机主拉取/复制新版代码后显式执行一次）：
     .venv/bin/python client/activate.py
@@ -10,8 +10,8 @@ Agent Bridge Atomic Version Activator (v2.9.0)
 1. 将当前 client/ 核心模块复制到独立的不可变快照目录 client/versions/<version_id>/；
 2. 在隔离的子进程中对快照执行导入与基础自检（不污染当前环境）；
 3. 自检通过后，通过 os.replace 原子更新 client/ACTIVE 指针；
-4. 本机所有正在运行的 MCP 薄壳与 watch_launcher 会在下一轮自动无感热切换到该快照，
-   既不需重启 AGY/CC/Codex，也无需人工逐个停旧重起各任务 watcher。
+4. 本机正在运行的 mcp_server、watch_launcher 和 codex_watch_runner 会自动换到该快照，
+   不需要重启 AGY/CC/Codex，也不需要逐个窗口操作。
 """
 
 from __future__ import annotations
@@ -93,13 +93,21 @@ def _self_check_snapshot(snap_dir: Path) -> tuple[bool, str, str]:
         "assert hasattr(hub_api, 'HubClient'); "
         "assert hasattr(watch_task, 'main') and hasattr(watch_task, 'read_live_lock'); "
         "assert hasattr(mcp_core, 'get_watch_plan') and hasattr(mcp_core, 'dispatch_tool'); "
-        "print(json.dumps({'ok': True, 'client_version': getattr(hub_api, 'CLIENT_VERSION', '')}))"
+        + (
+            # 与运行时一致：外壳模块（watch_launcher）排在快照之后
+            f"sys.path.append({str(snap_dir.parent.parent)!r}); "
+            "import mcp_shell, codex_watch_runner; "
+            "assert callable(mcp_shell.main) and callable(codex_watch_runner.main); "
+            if (snap_dir / "mcp_shell.py").is_file()
+            else ""
+        )
+        +        "print(json.dumps({'ok': True, 'client_version': getattr(hub_api, 'CLIENT_VERSION', '')}))"
     )
     proc = subprocess.run(
         [sys.executable, "-I", "-c", check_code],
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=60,
         check=False,
     )
     # 某些 venv 下 -I 会跳过 site-packages（如 httpx），回退不带 -I 仅隔离 sys.path[0]
@@ -108,7 +116,7 @@ def _self_check_snapshot(snap_dir: Path) -> tuple[bool, str, str]:
             [sys.executable, "-c", check_code],
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=60,
             check=False,
         )
     if proc.returncode != 0:
@@ -186,7 +194,11 @@ def _activate_current(client_dir: Path, keep_old: int, force: bool) -> dict:
                 continue
             kept += 1
             if kept > max(1, keep_old - 2):
-                unexpected = [p.name for p in d.iterdir() if p.name not in allowed_entries]
+                unexpected = [
+                    p.name
+                    for p in d.iterdir()
+                    if p.name not in allowed_entries and not re.fullmatch(r"[a-z][a-z0-9_]*\.py", p.name)
+                ]
                 if unexpected:
                     skipped_cleanup.append(f"{d.name} (含非代码文件: {', '.join(unexpected[:5])})")
                     continue
@@ -244,7 +256,7 @@ def _rollback_active(client_dir: Path) -> dict:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Agent Bridge v2.9.0 Atomic Version Activator")
+    parser = argparse.ArgumentParser(description="Agent Bridge v2.10.0 Atomic Version Activator")
     parser.add_argument("--client-dir", default=str(CLIENT_DIR), help="Path to client/ directory")
     parser.add_argument("--status", action="store_true", help="Show current ACTIVE snapshot status")
     parser.add_argument("--rollback", action="store_true", help="Roll back ACTIVE to previous snapshot")

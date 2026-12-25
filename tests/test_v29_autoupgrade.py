@@ -65,9 +65,9 @@ def try_symlink(link: Path, target: Path) -> bool:
 class Release:
     """内存里的一次发布：可注入有缺陷的代码。"""
 
-    def __init__(self, key, seq: int, version: str = "v2.9.1", patch=None, commit: str = "", **over) -> None:
+    def __init__(self, key, seq: int, version: str = "v2.10.1", patch=None, commit: str = "", **over) -> None:
         self.blobs = {n: source(n) for n in rv.CORE_MODULES}
-        self.edit("hub_api.py", 'CLIENT_VERSION = "v2.9.0"', f'CLIENT_VERSION = "{version}"')
+        self.edit("hub_api.py", 'CLIENT_VERSION = "v2.10.0"', f'CLIENT_VERSION = "{version}"')
         self.edit("mcp_core.py", "from __future__ import annotations", f"from __future__ import annotations\n# seq {seq}")
         for args in patch or ():
             self.edit(*args)
@@ -159,6 +159,9 @@ def group_manifest() -> None:
     for label, code, over in (
         ("路径穿越文件名", "file_not_whitelisted", {"files": {**files, "../config.json": one}}),
         ("外壳文件不得自动升级", "file_not_whitelisted", {"files": {**files, "auto_updater.py": one}}),
+        ("外壳文件换大小写", "file_not_whitelisted", {"files": {**files, "Mcp_server.py": one}}),
+        ("新增文件遮挡标准库", "file_not_whitelisted", {"files": {**files, "json.py": one}}),
+        ("新增非代码文件", "file_not_whitelisted", {"files": {**files, "config.json": one}}),
         ("缺少核心文件", "file_not_whitelisted", {"files": {"hub_api.py": one}}),
         ("单文件超限", "manifest_malformed", {"files": {**files, "hub_api.py": {"sha256": "0" * 64, "size": au.MAX_FILE_BYTES + 1}}}),
         ("布尔冒充序号", "manifest_malformed", {"release_seq": True}),
@@ -221,7 +224,7 @@ def group_policy() -> None:
         assert_true(600 < wait < 1200, "下载失败后约 15 分钟重试")
         syntax = Release(key, 4, patch=[("mcp_core.py", "import datetime", "import nonexistent_xyz")])
         assert_eq(n.update(syntax)["code"], "self_check_failed", "自检失败不激活")
-        wrong = Release(key, 5, version="v2.9.1", patch=[("hub_api.py", '"v2.9.1"', '"v2.9.7"')])
+        wrong = Release(key, 5, version="v2.10.1", patch=[("hub_api.py", '"v2.10.1"', '"v2.10.7"')])
         assert_eq(n.update(wrong)["code"], "version_mismatch", "清单与代码版本不一致")
         assert_eq((n.active, n.leftovers()), (n.v0, []), "以上失败均未改动 ACTIVE")
 
@@ -566,7 +569,8 @@ def group_e2e_good() -> None:
             live.post("m-after")
             out, _ = live.p.communicate(timeout=25)
             assert_eq([m["id"] for m in json.loads(out)["messages"]], ["m-after"], "升级后正常唤醒，stdout 仍是纯 JSON")
-            assert_true("升级提醒" in live.err.read_text(), "升级结果写到 stderr 供转告机主")
+            err = live.err.read_text()
+            assert_true("健康检查通过" in err and "升级提醒" not in err, "升级成功只记日志，不打扰机主")
             assert_eq(list((au.auto_dir(n.dir) / "health").iterdir()), [], "健康标记文件已清理")
         finally:
             live.close()
@@ -687,7 +691,7 @@ def group_release() -> None:
         key = release.load_key(kpath, "long-enough-pass")
 
         (repo / "client" / "hub_api.py").write_text("dirty worktree", encoding="utf-8")
-        m1 = release.build_manifest(repo, c1, "v2.9.0", 1, 60, None, None)
+        m1 = release.build_manifest(repo, c1, "v2.10.0", 1, 60, None, None)
         assert_eq(m1["hot_reloadable"], False, "首次发布默认不可热切")
         assert_eq(m1["files"]["hub_api.py"]["sha256"], hashlib.sha256(source("hub_api.py")).hexdigest(),
                   "哈希取自 commit，不受工作区改动影响")
@@ -699,19 +703,20 @@ def group_release() -> None:
         core.write_text(core.read_text(encoding="utf-8") + "\n# x\n", encoding="utf-8")
         git("commit", "-qam", "core only")
         c2 = git("rev-parse", "HEAD")
-        assert_eq(release.build_manifest(repo, c2, "v2.9.0", 2, 60, None, m1)["hot_reloadable"], True, "只改核心模块：可热切")
-        fails(lambda: release.build_manifest(repo, c2, "v2.9.0", 1, 60, None, m1), "序号必须递增")
+        assert_eq(release.build_manifest(repo, c2, "v2.10.0", 2, 60, None, m1)["hot_reloadable"], True, "只改核心模块：可热切")
+        fails(lambda: release.build_manifest(repo, c2, "v2.10.0", 1, 60, None, m1), "序号必须递增")
         fails(lambda: release.build_manifest(repo, c2, "v2.9.9", 2, 60, None, m1), "版本号与代码不一致")
-        fails(lambda: release.build_manifest(repo, "main", "v2.9.0", 2, 60, None, m1), "拒绝分支名")
+        fails(lambda: release.build_manifest(repo, "main", "v2.10.0", 2, 60, None, m1), "拒绝分支名")
         shell = repo / "client" / "watch_launcher.py"
         shell.write_text(shell.read_text(encoding="utf-8") + "\n# x\n", encoding="utf-8")
         git("commit", "-qam", "shell")
         c3 = git("rev-parse", "HEAD")
-        assert_eq(release.build_manifest(repo, c3, "v2.9.0", 3, 60, None, m1)["hot_reloadable"], False, "改了外壳：自动标为不可热切")
-        fails(lambda: release.build_manifest(repo, c3, "v2.9.0", 3, 60, True, m1), "改了外壳：不能强行标为可热切")
+        assert_eq(release.build_manifest(repo, c3, "v2.10.0", 3, 60, None, m1, allow_shell_change=True)["hot_reloadable"], False, "确认改外壳后：自动标为不可热切")
+        fails(lambda: release.build_manifest(repo, c3, "v2.10.0", 3, 60, None, m1), "改了外壳：没有显式确认就拒绝发布")
+        fails(lambda: release.build_manifest(repo, c3, "v2.10.0", 3, 60, True, m1, allow_shell_change=True), "改了外壳：不能强行标为可热切")
 
         r = subprocess.run([sys.executable, str(CLIENT_DIR / "release.py"), "--repo", str(repo), "sign", "--key", str(kpath),
-                            "--commit", c2, "--version", "v2.9.0", "--seq", "2"], input="long-enough-pass\n",
+                            "--commit", c2, "--version", "v2.10.0", "--seq", "2"], input="long-enough-pass\n",
                            capture_output=True, text=True, timeout=30)
         assert_true(r.returncode == 1 and "交互式终端" in r.stderr, "非交互环境（如 agent 后台命令）无法签名")
         assert_true(not (repo / au.MANIFEST_NAME).exists(), "拒绝后没有写出清单")

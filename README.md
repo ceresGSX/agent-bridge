@@ -22,7 +22,8 @@ agent-bridge/
     ├── requirements.txt
     ├── config.example.json
     ├── hub_api.py              # 标准 HTTPS 客户端
-    ├── mcp_server.py           # 本地 MCP Server（给 AGY / CC / Codex 挂载）
+    ├── mcp_server.py           # MCP 固定入口（给 AGY / CC / Codex 挂载；自动换到新版服务）
+    ├── mcp_shell.py            # MCP 服务本体（工具定义，随快照更新）
     └── runner.py               # 后台自动接单守护脚本（给 CC / Codex 自动干活）
 ```
 

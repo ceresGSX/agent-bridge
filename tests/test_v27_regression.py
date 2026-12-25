@@ -22,7 +22,7 @@ DASHBOARD_DIR = REPO_ROOT / "dashboard"
 sys.path.insert(0, str(CLIENT_DIR))
 
 import hub_api
-import mcp_server
+import mcp_shell as mcp_server
 import watch_task
 
 
@@ -45,6 +45,7 @@ def run_offline_tests() -> None:
     for pyf in [
         CLIENT_DIR / "hub_api.py",
         CLIENT_DIR / "mcp_server.py",
+        CLIENT_DIR / "mcp_shell.py",
         CLIENT_DIR / "watch_task.py",
         DASHBOARD_DIR / "server.py",
     ]:

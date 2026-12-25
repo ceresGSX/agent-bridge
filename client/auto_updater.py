@@ -1,7 +1,7 @@
 """
-Agent Bridge Signed Auto Updater (v2.9.0)
+Agent Bridge Signed Auto Updater (v2.10.0)
 
-本文件是验签与回滚的信任根，和 watch_launcher.py / mcp_server.py / activate.py 一样留在快照之外，
+本文件是验签、健康检查与回滚的信任根，和 watch_launcher.py / mcp_server.py / activate.py 一样留在快照之外，
 自动升级永远不会改写它，也不会改写 config*.json。
 
 铁律：
@@ -45,15 +45,20 @@ import runtime_versions  # noqa: E402
 
 # 外壳（快照之外的文件）的兼容级别。外壳接口有不兼容改动时加 1；
 # manifest.min_shell_level 高于本机时只提醒机主手动升级，不自动激活。
-SHELL_LEVEL = 1
+SHELL_LEVEL = 2
+# 改动其中任何一个，都需要机主手动升级一次（requirements.txt：自动升级不会安装依赖）。
 SHELL_FILES = (
     "activate.py",
     "auto_updater.py",
-    "codex_watch_runner.py",
     "mcp_server.py",
-    "release.py",
+    "requirements.txt",
     "watch_launcher.py",
 )
+# 不需要机主做任何事的提醒：只留在状态和审计里，不去打扰
+INFO_NOTICES = ("trial", "upgraded", "rolled_back")
+OWNER_NOTICE_REPEAT_SEC = 24 * 3600
+MAX_SNAPSHOT_FILES = 40
+_EXTRA_FILE = re.compile(r"[a-z][a-z0-9_]{0,63}\.py")
 
 MANIFEST_NAME = "RELEASE_MANIFEST.json"
 MANIFEST_SCHEMA = 1
@@ -159,6 +164,23 @@ def _is_int(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def snapshot_names_ok(names: Any) -> bool:
+    """
+    核心模块一个不能少；新版可以带新增的 .py（否则每加一个模块都要机主手动升级）。
+    新增文件不能与外壳或标准库同名，也不可能包含路径。
+    """
+    core = set(runtime_versions.CORE_MODULES)
+    return (
+        core <= set(names)
+        and len(names) <= MAX_SNAPSHOT_FILES
+        and all(
+            _EXTRA_FILE.fullmatch(n) and n not in SHELL_FILES and n != "release.py"
+            and n[:-3] not in sys.stdlib_module_names
+            for n in set(names) - core
+        )
+    )
+
+
 def verify_manifest(
     raw: bytes, public_keys: list[str], now: datetime.datetime | None = None
 ) -> dict[str, Any]:
@@ -202,8 +224,8 @@ def verify_manifest(
     if not isinstance(m["code_commit"], str) or not _HEX40.fullmatch(m["code_commit"]):
         raise UpdateError("manifest_malformed", "code_commit")
     files = m["files"]
-    if not isinstance(files, dict) or set(files) != set(runtime_versions.CORE_MODULES):
-        raise UpdateError("file_not_whitelisted", "清单文件必须与核心白名单完全一致")
+    if not isinstance(files, dict) or not snapshot_names_ok(files):
+        raise UpdateError("file_not_whitelisted", "清单须包含全部核心模块，新增文件只能是普通模块名的 .py")
     for name, meta in files.items():
         if (
             not isinstance(meta, dict)
@@ -234,7 +256,7 @@ def content_hash(files: dict[str, dict[str, Any]]) -> str:
     return h.hexdigest()
 
 
-def snapshot_content_hash(snap_dir: Path) -> str:
+def snapshot_content_hash(snap_dir: Path, names: Any = runtime_versions.CORE_MODULES) -> str:
     """
     只用于判断“当前版本是否已等于清单版本”，不用于安全校验。
     Windows 的 core.autocrlf 会把手动安装的源码检出为 CRLF，这里按 LF 归一，避免把同一版本当成新版。
@@ -242,7 +264,7 @@ def snapshot_content_hash(snap_dir: Path) -> str:
     return content_hash(
         {
             n: {"sha256": hashlib.sha256((snap_dir / n).read_bytes().replace(b"\r\n", b"\n")).hexdigest()}
-            for n in runtime_versions.CORE_MODULES
+            for n in names
         }
     )
 
@@ -380,6 +402,26 @@ def read_notice(client_dir: Path) -> dict[str, Any] | None:
         return None
 
 
+def take_owner_notice(client_dir: Path) -> dict[str, Any] | None:
+    """返回需要机主处理的提醒；同一条 24 小时内只返回一次，避免每次唤醒都打扰。"""
+    notice = read_notice(client_dir)
+    if not notice or notice.get("kind") in INFO_NOTICES:
+        return None
+    path = auto_dir(client_dir) / "notice_told.json"
+    # 同一问题反复写入时 at 会变，因此按内容去重
+    key = hashlib.sha256(f"{notice.get('kind')}\n{notice['message']}".encode("utf-8")).hexdigest()
+    try:
+        told = json.loads(path.read_text(encoding="utf-8"))
+        age = (utc_now() - parse_iso(told["at"])).total_seconds()
+        if told["key"] == key and 0 <= age < OWNER_NOTICE_REPEAT_SEC:
+            return None
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    with contextlib.suppress(OSError):
+        _write_json_atomic(path, {"key": key, "at": iso(utc_now())})
+    return notice
+
+
 def clear_notice(client_dir: Path) -> None:
     with contextlib.suppress(OSError):
         (auto_dir(client_dir) / "notice.json").unlink(missing_ok=True)
@@ -468,8 +510,7 @@ def file_url(repo: str, commit: str, name: str) -> str:
 def download_release(manifest: dict[str, Any], repo: str, fetch: Fetcher) -> dict[str, bytes]:
     """全部下载到内存并逐个核对；有一个不符就整体放弃，磁盘上不留半套文件。"""
     blobs: dict[str, bytes] = {}
-    for name in runtime_versions.CORE_MODULES:
-        meta = manifest["files"][name]
+    for name, meta in manifest["files"].items():
         data = fetch(file_url(repo, manifest["code_commit"], name), meta["size"])
         if len(data) != meta["size"] or hashlib.sha256(data).hexdigest() != meta["sha256"]:
             raise UpdateError("file_hash_mismatch", name)
@@ -509,12 +550,12 @@ def self_check(snap_dir: Path) -> str:
     """只能对已验签、已核对哈希（或本机既有）的快照调用：这里会真正执行快照代码。"""
     import activate
 
-    for name in runtime_versions.CORE_MODULES:
-        if name.endswith(".py"):
-            try:
-                compile((snap_dir / name).read_bytes(), name, "exec")
-            except (OSError, SyntaxError, ValueError) as exc:
-                raise UpdateError("self_check_failed", f"{name}: {exc}") from exc
+    # 按目录里实际有的文件检查：回滚目标可能是核心模块较少的旧版快照
+    for path in sorted(snap_dir.glob("*.py")):
+        try:
+            compile(path.read_bytes(), path.name, "exec")
+        except (OSError, SyntaxError, ValueError) as exc:
+            raise UpdateError("self_check_failed", f"{path.name}: {exc}") from exc
     try:
         ok, version, err = activate._self_check_snapshot(snap_dir)
     except subprocess.TimeoutExpired as exc:
@@ -588,7 +629,7 @@ def check_policy(client_dir: Path, state: dict[str, Any], m: dict[str, Any], dig
     if parse_version(m["version"]) < parse_version(snap["client_version"]):
         raise UpdateError("downgrade_rejected", f"{snap['client_version']} -> {m['version']}")
     with contextlib.suppress(OSError):
-        if snapshot_content_hash(snap["dir"]) == chash:
+        if snapshot_content_hash(snap["dir"], m["files"]) == chash:
             return "current"
     return "new"
 
@@ -818,7 +859,7 @@ def _check_and_stage(
     if verdict == "current":
         return {"result": "current", "version": m["version"]}
     if not m["hot_reloadable"] or m["min_shell_level"] > SHELL_LEVEL:
-        set_notice(client_dir, "manual", f"{m['version']} 改动了外壳程序，不能热切：请机主手动更新代码、运行 activate.py 并重启 MCP。")
+        set_notice(client_dir, "manual", f"{m['version']} 需要手动更新一次：请更新 client/ 代码并运行 activate.py，各任务窗口不用管。")
         return {"result": "manual_upgrade_required", "version": m["version"]}
 
     staged = state.get("staged")
@@ -1146,6 +1187,139 @@ class UpdateScheduler:
                     self.proc.wait(timeout=2)
 
 
+def _opt_value(argv: list[str], opt: str) -> str | None:
+    for i, a in enumerate(argv):
+        if a == opt and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith(opt + "="):
+            return a.split("=", 1)[1]
+    return None
+
+
+class UpgradeGuard:
+    """把自动升级接到监督循环上。每个入口都兜住异常：升级功能出错不能中断监督。"""
+
+    def __init__(self, client_dir: Path, state_dir: Path, raw_args: list[str], log: Callable[[str], None]) -> None:
+        self._log = log
+        self.client_dir, self.state_dir = client_dir, state_dir
+        self.config_path = _opt_value(raw_args, "--config") or str(client_dir / "config.json")
+        ids = _opt_value(raw_args, "--task-ids") or _opt_value(raw_args, "--task-id") or ""
+        self.task_ids = [t.strip() for t in ids.split(",") if t.strip()]
+        self.subscription = _opt_value(raw_args, "--subscription") or "default"
+        self.acked = self._ack_arg(raw_args)
+        self.health_file = client_dir / ".auto_upgrade" / "health" / f"{os.getpid()}.json"
+        self.scheduler = None
+        self.monitor = None
+        self.errors: set[str] = set()
+        self.strikes: dict[str, int] = {}
+        self.failed_recoveries = 0
+        self.next_hint = 0.0
+        # --once / --ack 是一次性命令，不做升级检查
+        flags = {a.split("=", 1)[0] for a in raw_args}
+        if not flags & {"--once", "--ack"}:
+            self.scheduler = self._safe(
+                lambda: UpdateScheduler(client_dir, self.config_path, state_dir), None
+            )
+
+    @staticmethod
+    def _ack_arg(argv: list[str]) -> str | None:
+        for i, a in enumerate(argv):
+            name, _, val = a.partition("=")
+            if name in ("--ack-and-watch", "--ack-up-to"):
+                if val:
+                    return val
+                return argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("-") else ""
+        return None
+
+    def _safe(self, fn, default):
+        try:
+            return fn()
+        except Exception as exc:
+            text = f"{type(exc).__name__}: {exc}"
+            if text not in self.errors:
+                self.errors.add(text)
+                self._log(f"自动升级功能异常（不影响监督）: {text}")
+            return default
+
+    def child_env(self) -> dict[str, str] | None:
+        if self.scheduler is None:
+            return None
+        return {**os.environ, HEALTH_ENV: str(self.health_file)}
+
+    def before_start(self, version_id: str, first: bool) -> None:
+        self.monitor = None
+        if self.scheduler is None:
+            return
+
+        def begin():
+            self.health_file.parent.mkdir(parents=True, exist_ok=True)
+            self.health_file.unlink(missing_ok=True)
+            # 多任务 --all 没有固定任务列表，无法核对游标：不作为晋升依据
+            if not self.task_ids or not TrialMonitor.needed(self.client_dir, version_id, not first):
+                return None
+            cfg = load_config_file(self.config_path)
+            safe = [re.sub(r"[^A-Za-z0-9_.-]", "_", s) for s in (str(cfg["agent_id"]), self.subscription)]
+            files = {
+                t: self.state_dir / safe[0] / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', t)}.{safe[1]}.json"
+                for t in self.task_ids
+            }
+            return TrialMonitor(
+                self.client_dir, version_id, cfg, files, self.health_file, self.acked if first else None, not first
+            )
+
+        self.monitor = self._safe(begin, None)
+        if self.monitor is not None:
+            self.monitor.strikes = self.strikes.get(version_id, 0)  # 重启子进程不清零连续失败次数
+
+    def tick(self) -> str:
+        """运行中定期调用；返回非空表示当前版本已判定故障，值为原因。"""
+        if self.scheduler is None:
+            return ""
+        self._safe(self.scheduler.tick, None)
+        now = time.monotonic()
+        if now >= self.next_hint:
+            self.next_hint = now + 30
+            rec = self._safe(lambda: TrialMonitor._read(self.health_file), None) or {}
+            self._safe(lambda: self.scheduler.hint(str(rec.get("recommended_client") or "")), None)
+        return self._verdict(lambda: self.monitor.tick()) if self.monitor else ""
+
+    def after_exit(self, rc: int, timed_out: bool) -> str:
+        return self._verdict(lambda: self.monitor.on_exit(rc, timed_out)) if self.monitor else ""
+
+    def _verdict(self, fn) -> str:
+        kind, reason = self._safe(fn, ("waiting", ""))
+        mon = self.monitor
+        self.strikes[mon.version_id] = mon.strikes
+        if kind == "healthy":
+            if self._safe(lambda: promote(self.client_dir, mon.version_id), False):
+                self._log(f"新版 {mon.version_id} 健康检查通过")
+            return ""
+        return reason if kind == "failed" else ("retry" if kind == "retry" else "")
+
+    def recover(self, reason: str) -> dict:
+        """子进程已结束后调用：回滚代码，再恢复被写坏的游标。"""
+        mon = self.monitor
+        res = self._safe(
+            lambda: rollback(self.client_dir, mon.version_id, reason), {"result": "rollback_failed"}
+        )
+        if res["result"] == "rollback_failed":
+            self.failed_recoveries += 1
+            if self.failed_recoveries >= 2:  # 连停更状态都写不进去时也不能无限重启
+                res = {**res, "halted": True}
+        restored = self._safe(mon.restore_cursors, 0)
+        self._log(f"新版 {mon.version_id} 故障（{reason}）: {res['result']}，恢复游标 {restored} 个")
+        return res
+
+    def close(self) -> None:
+        if self.scheduler is None:
+            return
+        self._safe(self.scheduler.close, None)
+        self._safe(lambda: self.health_file.unlink(missing_ok=True), None)
+        notice = self._safe(lambda: take_owner_notice(self.client_dir), None)
+        if notice:
+            self._log(f"升级提醒（请转告本机机主）: {notice['message']}")
+
+
 # --------------------------------------------------------------------------
 # 命令行
 # --------------------------------------------------------------------------
@@ -1166,7 +1340,7 @@ def status(client_dir: Path, config: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Agent Bridge Signed Auto Updater (v2.9.0)")
+    p = argparse.ArgumentParser(description="Agent Bridge Signed Auto Updater (v2.10.0)")
     p.add_argument("--client-dir", default=str(CLIENT_DIR))
     p.add_argument("--config", default="")
     p.add_argument("--state-dir", default="")

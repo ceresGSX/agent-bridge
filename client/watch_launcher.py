@@ -1,5 +1,8 @@
 """
-Agent Bridge Thin Watch Launcher (v2.9.0)
+Agent Bridge Thin Watch Launcher —— 固定外壳
+
+【本文件不随版本更新】新功能写进快照里的 watch_task.py；验签、健康检查和回滚写在 auto_updater.py。
+改动本文件意味着所有机主都要手动升级一次，发布工具会要求显式确认。
 
 职责：
 1. 作为 AGY / CC 后台任务长期稳定的外层入口：窗口永远只跑固定命令，无需因监督策略更新而手动重改各任务窗口；
@@ -19,7 +22,6 @@ import ctypes
 import json
 import os
 import signal
-import re
 import subprocess
 import sys
 import time
@@ -188,127 +190,74 @@ def _log(msg: str) -> None:
     print(f"[watch_launcher] {msg}", file=sys.stderr, flush=True)
 
 
-class _UpgradeGuard:
-    """把自动升级接到监督循环上。每个入口都兜住异常：升级功能出错不能中断监督。"""
+class _NoGuard:
+    """缺少 auto_updater.py 的旧安装：照常监督，不做升级检查。"""
 
-    def __init__(self, client_dir: Path, state_dir: Path, raw_args: list[str]) -> None:
-        self.client_dir, self.state_dir = client_dir, state_dir
-        self.config_path = _extract_opt_value(raw_args, "--config") or str(client_dir / "config.json")
-        ids = _extract_opt_value(raw_args, "--task-ids") or _extract_opt_value(raw_args, "--task-id") or ""
-        self.task_ids = [t.strip() for t in ids.split(",") if t.strip()]
-        self.subscription = _extract_opt_value(raw_args, "--subscription") or "default"
-        self.acked = self._ack_arg(raw_args)
-        self.health_file = client_dir / ".auto_upgrade" / "health" / f"{os.getpid()}.json"
-        self.scheduler = None
-        self.monitor = None
-        self.errors: set[str] = set()
-        self.strikes: dict[str, int] = {}
-        self.failed_recoveries = 0
-        self.next_hint = 0.0
-        # --once / --ack 是一次性命令，不做升级检查
-        flags = {a.split("=", 1)[0] for a in raw_args}
-        if auto_updater is not None and not flags & {"--once", "--ack"}:
-            self.scheduler = self._safe(
-                lambda: auto_updater.UpdateScheduler(client_dir, self.config_path, state_dir), None
-            )
+    monitor = None
 
-    @staticmethod
-    def _ack_arg(argv: list[str]) -> str | None:
-        for i, a in enumerate(argv):
-            name, _, val = a.partition("=")
-            if name in ("--ack-and-watch", "--ack-up-to"):
-                if val:
-                    return val
-                return argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("-") else ""
+    def child_env(self) -> None:
         return None
 
-    def _safe(self, fn, default):
-        try:
-            return fn()
-        except Exception as exc:
-            text = f"{type(exc).__name__}: {exc}"
-            if text not in self.errors:
-                self.errors.add(text)
-                _log(f"自动升级功能异常（不影响监督）: {text}")
-            return default
-
-    def child_env(self) -> dict[str, str] | None:
-        if self.scheduler is None:
-            return None
-        return {**os.environ, auto_updater.HEALTH_ENV: str(self.health_file)}
-
     def before_start(self, version_id: str, first: bool) -> None:
-        self.monitor = None
-        if self.scheduler is None:
-            return
-
-        def begin():
-            self.health_file.parent.mkdir(parents=True, exist_ok=True)
-            self.health_file.unlink(missing_ok=True)
-            # 多任务 --all 没有固定任务列表，无法核对游标：不作为晋升依据
-            if not self.task_ids or not auto_updater.TrialMonitor.needed(self.client_dir, version_id, not first):
-                return None
-            cfg = auto_updater.load_config_file(self.config_path)
-            safe = [re.sub(r"[^A-Za-z0-9_.-]", "_", s) for s in (str(cfg["agent_id"]), self.subscription)]
-            files = {
-                t: self.state_dir / safe[0] / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', t)}.{safe[1]}.json"
-                for t in self.task_ids
-            }
-            return auto_updater.TrialMonitor(
-                self.client_dir, version_id, cfg, files, self.health_file, self.acked if first else None, not first
-            )
-
-        self.monitor = self._safe(begin, None)
-        if self.monitor is not None:
-            self.monitor.strikes = self.strikes.get(version_id, 0)  # 重启子进程不清零连续失败次数
+        return None
 
     def tick(self) -> str:
-        """运行中定期调用；返回非空表示当前版本已判定故障，值为原因。"""
-        if self.scheduler is None:
-            return ""
-        self._safe(self.scheduler.tick, None)
-        now = time.monotonic()
-        if now >= self.next_hint:
-            self.next_hint = now + 30
-            rec = self._safe(lambda: auto_updater.TrialMonitor._read(self.health_file), None) or {}
-            self._safe(lambda: self.scheduler.hint(str(rec.get("recommended_client") or "")), None)
-        return self._verdict(lambda: self.monitor.tick()) if self.monitor else ""
+        return ""
 
     def after_exit(self, rc: int, timed_out: bool) -> str:
-        return self._verdict(lambda: self.monitor.on_exit(rc, timed_out)) if self.monitor else ""
-
-    def _verdict(self, fn) -> str:
-        kind, reason = self._safe(fn, ("waiting", ""))
-        mon = self.monitor
-        self.strikes[mon.version_id] = mon.strikes
-        if kind == "healthy":
-            if self._safe(lambda: auto_updater.promote(self.client_dir, mon.version_id), False):
-                _log(f"新版 {mon.version_id} 健康检查通过")
-            return ""
-        return reason if kind == "failed" else ("retry" if kind == "retry" else "")
-
-    def recover(self, reason: str) -> dict:
-        """子进程已结束后调用：回滚代码，再恢复被写坏的游标。"""
-        mon = self.monitor
-        res = self._safe(
-            lambda: auto_updater.rollback(self.client_dir, mon.version_id, reason), {"result": "rollback_failed"}
-        )
-        if res["result"] == "rollback_failed":
-            self.failed_recoveries += 1
-            if self.failed_recoveries >= 2:  # 连停更状态都写不进去时也不能无限重启
-                res = {**res, "halted": True}
-        restored = self._safe(mon.restore_cursors, 0)
-        _log(f"新版 {mon.version_id} 故障（{reason}）: {res['result']}，恢复游标 {restored} 个")
-        return res
+        return ""
 
     def close(self) -> None:
-        if self.scheduler is None:
-            return
-        self._safe(self.scheduler.close, None)
-        self._safe(lambda: self.health_file.unlink(missing_ok=True), None)
-        notice = self._safe(lambda: auto_updater.read_notice(self.client_dir), None)
-        if notice:
-            _log(f"升级提醒（请转告本机机主）: {notice['message']}")
+        return None
+
+
+def run_snapshot_script(client_dir: Path, name: str, argv: list[str], parent_env: str) -> int:
+    """
+    运行当前快照里的常驻脚本；它以 75 退出时换成新快照重新启动。
+    子进程可用环境变量 parent_env 里的 PID 判断外层是否还在。
+    """
+    job = _WindowsJobGuard()
+    proc: subprocess.Popen | None = None
+    stop_code = 0
+
+    def on_stop(signum: int, _frame) -> None:
+        nonlocal stop_code
+        stop_code = 130 if signum == signal.SIGINT else 143
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+
+    signal.signal(signal.SIGTERM, on_stop)
+    signal.signal(signal.SIGINT, on_stop)
+    reloads: list[float] = []
+    try:
+        while not stop_code:
+            _, code_dir = runtime_versions.resolve_code_dir(client_dir)
+            script = code_dir / name
+            if not script.is_file():
+                script = client_dir / name
+            proc = subprocess.Popen(
+                [sys.executable, str(script), *argv], env={**os.environ, parent_env: str(os.getpid())}
+            )
+            job.assign(proc)
+            if stop_code:  # 信号恰好在启动期间到达
+                proc.terminate()
+            rc = proc.wait()
+            if stop_code or rc != RELOAD_EXIT_CODE:
+                return stop_code or rc
+            now = time.monotonic()
+            reloads = [t for t in reloads if now - t <= CIRCUIT_WINDOW_SEC] + [now]
+            if len(reloads) >= CIRCUIT_MAX_RELOADS:
+                _log(f"{name} 连续换版 {len(reloads)} 次，已停止")
+                return 3
+        return stop_code
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        job.close()
 
 
 def main() -> int:
@@ -350,7 +299,7 @@ def main() -> int:
 
     reload_timestamps: list[float] = []
     iteration = 0
-    guard = _UpgradeGuard(client_dir, Path(effective_state_dir), raw_args)
+    guard = auto_updater.UpgradeGuard(client_dir, Path(effective_state_dir), raw_args, _log) if auto_updater else _NoGuard()
 
     try:
         while True:

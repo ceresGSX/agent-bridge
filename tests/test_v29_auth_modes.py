@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(REPO_ROOT / "client"), str(REPO_ROOT / "tests")]
 
 import mcp_core  # noqa: E402
-import mcp_server  # noqa: E402
+import mcp_shell as mcp_server  # noqa: E402
 import watch_task  # noqa: E402
 from test_v28_hotreload import assert_eq, assert_true  # noqa: E402
 

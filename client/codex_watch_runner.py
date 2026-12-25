@@ -1,5 +1,5 @@
 """
-Agent Bridge Official External Wakeup Runner for Codex CLI (v2.8.0)
+Agent Bridge Official External Wakeup Runner for Codex CLI (v2.10.0)
 
 开箱即用的 Codex 零 Token 外部唤醒封装：
 1. 持有独立外层 runner 锁（覆盖 唤醒 → 生成 → 发帖 → --ack 全周期，防止交接窗口双实例并行）；
@@ -25,6 +25,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -37,12 +38,41 @@ if str(CLIENT_DIR) not in sys.path:
 import hub_api  # noqa: E402
 import mcp_core  # noqa: E402
 import runtime_versions  # noqa: E402
+
+# 本文件从快照里运行时，外壳模块在 client/ 根目录；排在最后，不遮挡同版本模块
+if CLIENT_DIR.parent.name == "versions" and str(CLIENT_DIR.parent.parent) not in sys.path:
+    sys.path.append(str(CLIENT_DIR.parent.parent))
+
 import watch_launcher  # noqa: E402
 import watch_task  # noqa: E402
 
 SCHEMA_FILENAME = "codex_watch_schema.json"
 MAX_BATCH_RETRIES = 3
 RETRY_BACKOFFS = (15, 45, 120)
+PARENT_ENV = "AGENT_BRIDGE_RUNNER_PARENT"
+
+
+def _delegate_to_snapshot(client_dir: Path) -> bool:
+    """
+    用 client/codex_watch_runner.py 这个固定入口启动时，改为运行当前快照里的同名脚本，
+    这样 launchd 等常驻入口不用改也能跟着升级。v2.10 之前的快照不能独立运行，仍用本文件。
+    """
+    if CLIENT_DIR.parent.name == "versions" or os.environ.get(PARENT_ENV):
+        return False
+    _, code_dir = runtime_versions.resolve_code_dir(client_dir)
+    return code_dir != client_dir and all((code_dir / n).is_file() for n in ("mcp_shell.py", Path(__file__).name))
+
+
+def _stop_when_parent_dies(parent_pid: int) -> None:
+    """外层被强杀时本进程不能继续占着锁。Windows 由外层的 Job Object 处理。"""
+
+    def loop() -> None:
+        while watch_launcher._is_parent_alive(parent_pid):
+            time.sleep(1.0)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    if os.name != "nt":
+        threading.Thread(target=loop, daemon=True).start()
 
 
 def _default_client_dir() -> Path:
@@ -336,7 +366,7 @@ def _ack_explicit(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Agent Bridge Official External Wakeup Runner for Codex CLI (v2.8.0)")
+    parser = argparse.ArgumentParser(description="Agent Bridge Official External Wakeup Runner for Codex CLI (v2.10.0)")
     parser.add_argument("--config", required=True, help="Path to config.json")
     parser.add_argument("--task-id", required=True, help="Task ID to watch")
     parser.add_argument("--subscription", default="default", help="Local cursor subscription name")
@@ -358,6 +388,10 @@ def main() -> int:
     args = parser.parse_args()
 
     client_dir = Path(args.client_dir).resolve() if args.client_dir else _default_client_dir()
+    if _delegate_to_snapshot(client_dir):
+        argv = sys.argv[1:] if args.client_dir else [*sys.argv[1:], "--client-dir", str(client_dir)]
+        return watch_launcher.run_snapshot_script(client_dir, Path(__file__).name, argv, PARENT_ENV)
+    outer_pid = int(os.environ.get(PARENT_ENV) or 0)
     state_dir = Path(args.state_dir).resolve() if args.state_dir else (client_dir / ".watch_state")
     cfg_path = str(Path(args.config).resolve())
     custom_cmd = json.loads(args.codex_cmd_json) if args.codex_cmd_json else None
@@ -403,6 +437,10 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
 
+    if outer_pid:
+        _stop_when_parent_dies(outer_pid)
+    started_version = runtime_versions.resolve_code_dir(client_dir)[0]
+
     batch_failures = _load_retry_counts(state_dir, agent_id, args.task_id)
     max_retries = max(1, int(args.max_retries))
 
@@ -413,7 +451,9 @@ def main() -> int:
     try:
         while not stopping:
             cfg = hub_api.load_config(cfg_path)
-            _, code_dir = runtime_versions.resolve_code_dir(client_dir)
+            active_version, code_dir = runtime_versions.resolve_code_dir(client_dir)
+            if outer_pid and active_version != started_version:
+                return watch_launcher.RELOAD_EXIT_CODE  # 两轮之间没有进行中的工作，交给外层换新版
             schema_path = code_dir / SCHEMA_FILENAME
             if not schema_path.is_file():
                 schema_path = client_dir / SCHEMA_FILENAME
