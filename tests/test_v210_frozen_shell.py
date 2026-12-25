@@ -222,13 +222,31 @@ def group_bad_version() -> None:
         assert_true("_reload_warning" in json.dumps(r), "并说明正在使用旧版")
         c.close()
 
-        (box.dir / "versions" / "bad-import" / "mcp_shell.py").write_text("import time\ntime.sleep(999)\n")
+        hung = box.dir / "hung.txt"
+        (box.dir / "versions" / "bad-import" / "mcp_shell.py").write_text(
+            f"import os, time\nopen({str(hung)!r}, 'a').write(str(os.getpid()) + '\\n')\ntime.sleep(999)\n", encoding="utf-8")
         rv.write_active_atomic(box.dir, "bad-import", "v2.10.0", "")
         text = (box.dir / "mcp_server.py").read_text(encoding="utf-8")
         (box.dir / "mcp_server.py").write_text(text.replace("START_TIMEOUT_SEC = 45.0", "START_TIMEOUT_SEC = 6.0"), encoding="utf-8")
         c = Client(box)
         assert_eq(c.tool()["tag"], "v1", "快照卡死且没有上一版：退到 client/ 源码")
         c.close()
+        pids = [int(x) for x in hung.read_text().split()]
+        assert_true(bool(pids) and all(gone(x) for x in pids), "启动卡死的进程不残留")
+
+        hung.unlink()
+        c = Client(box, init=False)
+        c.send("initialize", INIT)
+        end = time.time() + 20
+        while not (hung.exists() and hung.read_text().strip()) and time.time() < end:
+            time.sleep(0.1)
+        if os.name == "nt":
+            c.close()
+        else:
+            c.p.terminate()
+            c.p.wait(timeout=5)
+        c.err.close()
+        assert_true(all(gone(int(x)) for x in hung.read_text().split()), "新版还在启动时外壳就被关闭：同样不残留")
 
 
 def group_crash() -> None:
@@ -386,6 +404,11 @@ def group_notice_and_entries() -> None:
         got = {(e["script"], e["verdict"]) for e in res["entries"]}
         assert_eq(got, {("watch_launcher.py", "ok"), ("watch_launcher.py", "old_process"), ("versions/v/watch_task.py", "ok"),
                         ("codex_external_exec.py", "legacy_entry")}, "区分固定入口、待换新的进程和旧入口")
+        elsewhere = entry_check.check(d, [(now, "python /elsewhere/client/watch_launcher.py --task-id SECRET")], [])
+        assert_true(not elsewhere["entries"] and "--client-dir" in elsewhere["warning"], "查错目录时明确提示，不会误报没有问题")
+        real = subprocess.run([sys.executable, str(CLIENT_DIR / "entry_check.py"), "--client-dir", str(CLIENT_DIR)],
+                              capture_output=True, timeout=90, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        assert_true(json.loads(real.stdout)["scanned_processes"] > 5, "能读到本机真实进程列表")
         assert_true(res["needs_owner"] and "SECRET" not in json.dumps(res), "旧入口需要机主处理；不输出完整命令")
 
 

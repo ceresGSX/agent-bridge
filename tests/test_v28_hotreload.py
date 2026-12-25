@@ -61,6 +61,16 @@ class _MockHubState:
             }
         ]
         self.lock = threading.Lock()
+        # 设为某个客户端版本后，该版本暂时看不到 held 里的消息，直到有其他版本的客户端来轮询
+        self.hold_from = ""
+        self.held: set[str] = set()
+
+    def visible(self, client_version: str) -> list[dict]:
+        with self.lock:
+            if self.hold_from and client_version and client_version != self.hold_from:
+                self.hold_from = ""
+            hide = self.held if self.hold_from and client_version == self.hold_from else set()
+            return [m for m in self.messages if m["id"] not in hide]
 
 
 def _start_mock_hub(state: _MockHubState) -> tuple[socketserver.TCPServer, int]:
@@ -78,8 +88,8 @@ def _start_mock_hub(state: _MockHubState) -> tuple[socketserver.TCPServer, int]:
 
         def do_GET(self):
             if self.path.startswith("/api/tasks/t-hot/watch"):
-                with state.lock:
-                    last_id = state.messages[-1]["id"] if state.messages else ""
+                seen = state.visible(self.headers.get("X-Client-Version") or "")
+                last_id = seen[-1]["id"] if seen else ""
                 self._send(
                     200,
                     {
@@ -96,8 +106,7 @@ def _start_mock_hub(state: _MockHubState) -> tuple[socketserver.TCPServer, int]:
                 from urllib.parse import parse_qs, urlparse
                 qs = parse_qs(urlparse(self.path).query)
                 after_id = (qs.get("after_id") or [""])[0]
-                with state.lock:
-                    msgs = list(state.messages)
+                msgs = state.visible(self.headers.get("X-Client-Version") or "")
                 if after_id:
                     idx = next((i for i, m in enumerate(msgs) if m["id"] == after_id), -1)
                     if idx >= 0:

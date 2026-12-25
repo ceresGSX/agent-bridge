@@ -7,7 +7,7 @@
 1. 备份后更新 `client/` 全部程序文件，在 `.venv` 里执行 `pip install -r client/requirements.txt`（新增 `cryptography`）。
 2. 运行 `python client/activate.py`。
 3. **v2.10.0 改了外壳：从旧版升上来时，MCP 要在会话下次重启后才换成新外壳，不必专门重启；监督任务下次重新启动时自然换新，不用逐个窗口操作。** 之后的常规更新不再需要这一步。
-4. 运行 `python client/entry_check.py`（只读），确认没有 `legacy_entry`。如果 launchd 等常驻服务还指向旧脚本，它不会自动升级，须由机主同意后改用 `get_watch_plan` 给出的命令。
+4. 运行 `python client/entry_check.py --client-dir <实际使用的 client 目录>`（只读），确认没有 `legacy_entry`，也没有“不在这个目录下运行”的提示。如果 launchd 等常驻服务还指向旧脚本，它不会自动升级，须由机主同意后改用 `get_watch_plan` 给出的命令。
 5. 需要自动升级时，由机主修改 `config.json`：
 
 ```json
@@ -59,7 +59,8 @@ python client/release.py verify --public-key <公钥>
 | 快照 | `mcp_shell.py`（工具定义）、`mcp_core.py`、`watch_task.py`、`hub_api.py`、`codex_watch_runner.py` 等，以及以后新增的 `.py` | 自动更新，不用重启会话 |
 
 - 固定外壳、安全检查文件或 `requirements.txt` 有改动时，`release.py sign` 会直接拒绝；确有必要才加 `--allow-shell-change`，此时清单标为不可热切，每位机主都要手动升级一次。外壳接口不兼容时，请把 `SHELL_LEVEL` 加 1。
-- 部分客户端不会重新读取工具列表：已有工具只能新增可选参数，不能改名或删除参数。
+- 部分客户端不会重新读取工具列表：已有工具只能新增可选参数，不能改名、删除参数或新增必填参数；`release.py sign` 会与上一版比较，不兼容就拒绝发布。
+- `get_watch_plan` 返回的 `served_by_version` 是实际处理请求的快照，可用来核对换版是否生效。
 - `watch_launcher.py` 传给 `watch_task.py` 的参数、`mcp_server.py` 传给 `mcp_shell.py` 的 `--config` / `--client-dir` / `--code-dir`，以及退出码 75 的含义，是新旧版本之间的固定约定，不能改。
 
 ## 哪些事会提醒机主

@@ -14,6 +14,7 @@ Agent Bridge Release Signer (v2.10.0) —— 只由发布机主在自己的电�
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime
 import getpass
 import hashlib
@@ -82,6 +83,32 @@ def public_hex(key: Any) -> str:
     return key.public_key().public_bytes(s.Encoding.Raw, s.PublicFormat.Raw).hex()
 
 
+def tool_params(source: str) -> dict[str, tuple[set[str], set[str]]]:
+    """从 mcp_shell.py 源码读出每个工具的（全部参数，必填参数）；只解析，不执行。"""
+    out = {}
+    for fn in ast.parse(source).body:
+        if isinstance(fn, ast.FunctionDef) and any(ast.unparse(d).startswith("mcp.tool") for d in fn.decorator_list):
+            a = fn.args
+            pos = [x.arg for x in (*a.posonlyargs, *a.args)]
+            required = set(pos[: len(pos) - len(a.defaults)])
+            required |= {k.arg for k, d in zip(a.kwonlyargs, a.kw_defaults) if d is None}
+            out[fn.name] = ({*pos, *(k.arg for k in a.kwonlyargs)}, required)
+    return out
+
+
+def tool_breaks(old: str, new: str) -> list[str]:
+    """客户端可能一直用旧的工具定义：旧参数的调用在新版里必须仍然有效。"""
+    before, after = tool_params(old), tool_params(new)
+    out = []
+    for name, (params, required) in before.items():
+        if name not in after:
+            out.append(f"删除了工具 {name}")
+            continue
+        out += [f"{name} 删除了参数 {p}" for p in sorted(params - after[name][0])]
+        out += [f"{name} 新增了必填参数 {p}" for p in sorted(after[name][1] - required)]
+    return out
+
+
 def build_manifest(
     repo: Path, commit: str, version: str, seq: int, expires_days: int, hot_reloadable: bool | None,
     previous: dict[str, Any] | None, now: datetime.datetime | None = None, allow_shell_change: bool = False,
@@ -113,6 +140,10 @@ def build_manifest(
     if previous is not None:
         if seq <= previous["release_seq"]:
             raise ReleaseError(f"--seq 必须大于上一版的 {previous['release_seq']}")
+        if _git(repo, "ls-tree", "--name-only", previous["code_commit"], "client/mcp_shell.py").strip():
+            old, new = (_git(repo, "show", f"{c}:client/mcp_shell.py").decode("utf-8") for c in (previous["code_commit"], commit))
+            if breaks := tool_breaks(old, new):
+                raise ReleaseError(f"不兼容仍在使用旧工具定义的会话: {'；'.join(breaks)}")
         diff = _git(repo, "diff", "--name-only", previous["code_commit"], commit, "--",
                     *[f"client/{n}" for n in au.SHELL_FILES]).decode().split()
         shell_changed = [Path(p).name for p in diff]

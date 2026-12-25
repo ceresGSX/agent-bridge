@@ -582,8 +582,12 @@ def _bad_release(label: str, patch, reason: str) -> None:
         live = Live(tmp, key)
         try:
             n = live.node
+            # 旧版若抢先轮询到这条消息就会正常唤醒退出，坏版本根本没有运行：让它只能由新版先看到
+            live.hub.held, live.hub.hold_from = {"m-critical"}, "v2.10.0"
             live.post("m-critical")
             assert_eq(n.update(Release(key, 2, patch=patch))["result"], "activated", f"{label}：坏版本通过自检并激活")
+            live.wait(lambda: n.state["release"]["status"] == "failed", "回滚", timeout=60)
+            live.hub.hold_from = ""  # 崩溃的版本来不及轮询：回滚后放行，让旧版收到
             out, _ = live.p.communicate(timeout=40)
             assert_eq((live.p.returncode, n.active), (0, n.v0), f"{label}：自动退回旧版且监督没有中断")
             assert_eq([m["id"] for m in json.loads(out)["messages"]], ["m-critical"], f"{label}：消息没有丢")
@@ -720,6 +724,24 @@ def group_release() -> None:
                            capture_output=True, text=True, timeout=30)
         assert_true(r.returncode == 1 and "交互式终端" in r.stderr, "非交互环境（如 agent 后台命令）无法签名")
         assert_true(not (repo / au.MANIFEST_NAME).exists(), "拒绝后没有写出清单")
+
+        git("checkout", "-q", c2)
+        tools = repo / "client" / "mcp_shell.py"
+        text = tools.read_text(encoding="utf-8")
+        for label, old, new, ok in (
+            ("新增可选参数：允许", "def delete_file(file_key: str)", 'def delete_file(file_key: str, note: str = "")', True),
+            ("新增必填参数：拒绝发布", "def delete_file(file_key: str)", "def delete_file(file_key: str, note: str)", False),
+            ("参数改名：拒绝发布", "def delete_file(file_key: str)", 'def delete_file(key: str = "")', False),
+            ("删除工具：拒绝发布", "@mcp.tool()\ndef delete_file", "def delete_file", False),
+        ):
+            assert old in text, old
+            tools.write_text(text.replace(old, new), encoding="utf-8")
+            git("commit", "-qam", label)
+            c = git("rev-parse", "HEAD")
+            if ok:
+                assert_eq(release.build_manifest(repo, c, "v2.10.0", 4, 60, None, m1)["hot_reloadable"], True, label)
+            else:
+                fails(lambda: release.build_manifest(repo, c, "v2.10.0", 4, 60, None, m1), label)
 
 
 GROUPS = {k[len("group_"):]: v for k, v in list(globals().items()) if k.startswith("group_")}

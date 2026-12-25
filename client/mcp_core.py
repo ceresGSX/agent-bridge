@@ -364,6 +364,7 @@ def get_watch_plan(
     return {
         "task_id": task_id,
         "agent_id": hub.agent_id,
+        "served_by_version": Path(__file__).resolve().parent.name,  # 实际处理本次请求的快照，用于核对换版
         "cli_type": cli_type,
         "auto_wake": auto_wake,
         "action": action,

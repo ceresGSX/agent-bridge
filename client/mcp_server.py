@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -131,6 +132,14 @@ class _Child:
         if init is not None and not self.tools:
             raise RuntimeError("没有返回任何工具")
 
+    def kill(self) -> None:
+        """启动失败的进程可能卡在导入阶段，看不到 stdin 关闭，只能直接结束。"""
+        self.closed = True
+        try:
+            self.proc.kill()
+        except OSError:
+            pass
+
     def close(self) -> None:
         """关闭 stdin 让它自行退出；不退再终止。"""
         if self.closed:
@@ -159,6 +168,7 @@ class _Outer:
         self.cond = threading.Condition(threading.RLock())
         self.current: _Child | None = None
         self.retired: list[_Child] = []
+        self.alive: list[_Child] = []  # 所有尚未结束的子进程，包括正在启动的
         self.init: dict[str, Any] | None = None
         self.init_pending = False
         self.meta: dict[str, Any] | None = None
@@ -227,8 +237,9 @@ class _Outer:
         with self.cond:
             lost = list(child.inflight.values())
             child.inflight.clear()
-            if child in self.retired:
-                self.retired.remove(child)
+            for group in (self.retired, self.alive):
+                if child in group:
+                    group.remove(child)
             crashed = child is self.current
             if crashed:
                 self.current = None
@@ -261,7 +272,11 @@ class _Outer:
     def _start(self, version: str, code_dir: Path, init: dict[str, Any] | None) -> _Child | None:
         child = None
         try:
-            child = _Child(self, version, code_dir, self.argv)
+            with self.cond:  # 与 shutdown 互斥：不会在清理之后又冒出新进程
+                if self.stopping:
+                    return None
+                child = _Child(self, version, code_dir, self.argv)
+                self.alive.append(child)
             child.handshake(init, self.meta)
             return child
         except Exception as exc:
@@ -270,7 +285,7 @@ class _Outer:
             with self.cond:
                 self._record_failure(version)
             if child is not None:
-                child.close()
+                child.kill()
             return None
 
     def step(self) -> None:
@@ -409,16 +424,26 @@ class _Outer:
         """客户端已关闭连接：让子进程把手头的结果写完。"""
         with self.cond:
             self.stopping = True
-            children = [c for c in [self.current, *self.retired] if c is not None]
+            children = list(self.alive)
+            serving = [self.current, *self.retired]
             self.cond.notify_all()
         for c in children:
-            c.close()
+            if c in serving:
+                c.close()
+            else:
+                c.kill()
         end = time.monotonic() + 2 * EXIT_GRACE_SEC + 1
         for c in children:
             try:
                 c.proc.wait(timeout=max(0.1, end - time.monotonic()))
             except subprocess.TimeoutExpired:
-                c.proc.kill()
+                c.kill()
+
+    def on_signal(self, signum: int, _frame: Any) -> None:
+        """有些客户端几秒后就发 SIGTERM：立即结束全部子进程，不留孤儿。"""
+        for c in list(self.alive):
+            c.kill()
+        os._exit(128 + signum)
 
 
 def main() -> int:
@@ -427,6 +452,7 @@ def main() -> int:
         return 1
     out = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
     outer = _Outer(sys.argv[1:], out)
+    signal.signal(signal.SIGTERM, outer.on_signal)
     threading.Thread(target=outer.supervise, daemon=True).start()
     try:
         for raw in sys.stdin.buffer:

@@ -1,7 +1,8 @@
 """
 Agent Bridge Entry Check (v2.10.0) —— 只读检查：下次启动时实际会运行哪个入口
 
-    python client/entry_check.py
+    python client/entry_check.py                        # 检查本文件所在的 client/
+    python client/entry_check.py --client-dir <目录>    # 检查另一处正在使用的安装
 
 回答“旧进程或 launchd 会不会一直把旧入口拉起来”。只列出和本 client/ 目录有关的条目，
 只输出脚本名和结论，不输出完整命令（其中可能有任务 ID 或密钥路径）。不启停任何进程，也不改任何配置。
@@ -9,6 +10,7 @@ Agent Bridge Entry Check (v2.10.0) —— 只读检查：下次启动时实际�
 
 from __future__ import annotations
 
+import argparse
 import datetime
 import json
 import os
@@ -57,10 +59,10 @@ def _processes() -> list[tuple[float, str]]:
         ps = (
             "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
             "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | ForEach-Object { "
-            "[string][int]((Get-Date) - $_.CreationDate).TotalSeconds + ' ' + $_.CommandLine }"
+            "[string][int]((Get-Date) - $_.CreationDate).TotalSeconds + ' ' + ($_.CommandLine -replace '[\\r\\n]',' ') }"
         )
         raw = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, timeout=60, check=True).stdout
-        rows = [ln.split(" ", 1) for ln in raw.decode("utf-8", "replace").splitlines() if " " in ln]
+        rows = [ln.split(" ", 1) for ln in raw.decode("utf-8-sig", "replace").splitlines() if " " in ln]
         return [(now - int(age), cmd) for age, cmd in rows if age.isdigit()]
     raw = subprocess.run(["ps", "-axww", "-o", "etime=,command="], capture_output=True, timeout=30, check=True).stdout
     out = []
@@ -87,27 +89,45 @@ def _launch_agents(folder: Path) -> list[tuple[str, str]]:
 
 def check(client_dir: Path, processes: list[tuple[float, str]], agents: list[tuple[str, str]]) -> dict:
     entries: dict[tuple[str, str, str], dict] = {}
+    others = 0
     rows = [("process", "", started, cmd) for started, cmd in processes] + [("launchd", n, None, cmd) for n, cmd in agents]
     for kind, label, started, cmd in rows:
         rel = script_of(cmd, client_dir)
-        if not rel or rel in IGNORED:
+        if not rel:
+            others += any(re.search(rf"[\\/]{re.escape(n)}(?=[\"'\s]|$)", cmd) for n in (*STABLE, *INNER))
+            continue
+        if rel in IGNORED:
             continue
         verdict, detail = classify(rel, client_dir, started)
         e = entries.setdefault((kind, label, rel + verdict), {
             "kind": kind, **({"label": label} if label else {}), "script": rel, "verdict": verdict, "detail": detail, "count": 0})
         e["count"] += 1
     items = list(entries.values())
-    return {"needs_owner": any(e["verdict"] == "legacy_entry" for e in items), "entries": items}
+    out = {
+        "client_dir": str(client_dir), "scanned_processes": len(processes),
+        "needs_owner": any(e["verdict"] == "legacy_entry" for e in items), "entries": items,
+    }
+    if others:  # 空列表不等于没问题：很可能查错了目录
+        out["warning"] = f"另有 {others} 个 agent-bridge 进程不在这个目录下运行；请用 --client-dir 指定实际使用的目录"
+    return out
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Agent Bridge Entry Check（只读）")
+    parser.add_argument("--client-dir", default=str(CLIENT_DIR), help="要检查的 client/ 目录，默认为本文件所在目录")
+    client_dir = Path(parser.parse_args().client_dir).resolve()
+    if not (client_dir / "watch_launcher.py").is_file():
+        parser.error(f"{client_dir} 里没有 watch_launcher.py，不是 client/ 目录")
     try:
         processes = _processes()
     except (OSError, subprocess.SubprocessError) as exc:
         print(json.dumps({"error": f"无法读取进程列表: {type(exc).__name__}"}, ensure_ascii=False))
         return 1
+    if not processes:
+        print(json.dumps({"error": "进程列表为空，无法判断"}, ensure_ascii=False))
+        return 1
     agents = _launch_agents(Path.home() / "Library" / "LaunchAgents") if sys.platform == "darwin" else []
-    print(json.dumps(check(CLIENT_DIR, processes, agents), ensure_ascii=False, indent=2))
+    print(json.dumps(check(client_dir, processes, agents), ensure_ascii=False, indent=2))
     return 0
 
 
