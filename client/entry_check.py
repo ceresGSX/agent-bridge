@@ -24,6 +24,7 @@ CLIENT_DIR = Path(__file__).resolve().parent
 STABLE = ("mcp_server.py", "watch_launcher.py", "codex_watch_runner.py")
 INNER = ("watch_task.py", "mcp_shell.py", "codex_watch_runner.py")  # 由固定入口从 versions/ 里拉起
 IGNORED = ("activate.py", "auto_updater.py", "release.py", "entry_check.py")
+_SHELL = re.compile(r"[\"']?(?:\S*[\\/])?-?(?:zsh|bash|sh|dash|fish|cmd|powershell|pwsh)(?:\.exe)?[\"']?(?:\s|$)", re.I)
 _ELAPSED = re.compile(r"(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)")
 
 
@@ -75,21 +76,25 @@ def _processes() -> list[tuple[float, str]]:
     return out
 
 
-def _launch_agents(folder: Path) -> list[tuple[str, str]]:
-    out = []
+def _launch_agents(folder: Path) -> tuple[list[tuple[str, str]], int]:
+    """返回（条目，读不了的配置数）。"""
+    out: list[tuple[str, str]] = []
+    unreadable = 0
     for p in sorted(folder.glob("*.plist")) if folder.is_dir() else ():
         try:
             data = plistlib.loads(p.read_bytes())
             argv = data.get("ProgramArguments") or [data.get("Program") or ""]
             out.append((p.name, " ".join(map(str, argv))))
         except (OSError, ValueError, AttributeError, plistlib.InvalidFileException):
-            continue
-    return out
+            unreadable += 1
+    return out, unreadable
 
 
-def check(client_dir: Path, processes: list[tuple[float, str]], agents: list[tuple[str, str]]) -> dict:
+def check(client_dir: Path, processes: list[tuple[float, str]], agents: list[tuple[str, str]], unreadable: int = 0) -> dict:
     entries: dict[tuple[str, str, str], dict] = {}
     others = 0
+    # shell 的命令文本里可能只是提到了脚本名；真正运行的 python 进程会单独列出
+    processes = [(started, cmd) for started, cmd in processes if not _SHELL.match(cmd)]
     rows = [("process", "", started, cmd) for started, cmd in processes] + [("launchd", n, None, cmd) for n, cmd in agents]
     for kind, label, started, cmd in rows:
         rel = script_of(cmd, client_dir)
@@ -107,6 +112,8 @@ def check(client_dir: Path, processes: list[tuple[float, str]], agents: list[tup
         "client_dir": str(client_dir), "scanned_processes": len(processes),
         "needs_owner": any(e["verdict"] == "legacy_entry" for e in items), "entries": items,
     }
+    if unreadable:
+        out["incomplete"] = f"有 {unreadable} 个 launchd 配置读不了，没有检查"
     if others:  # 空列表不等于没问题：很可能查错了目录
         out["warning"] = f"另有 {others} 个 agent-bridge 进程不在这个目录下运行；请用 --client-dir 指定实际使用的目录"
     return out
@@ -126,8 +133,9 @@ def main() -> int:
     if not processes:
         print(json.dumps({"error": "进程列表为空，无法判断"}, ensure_ascii=False))
         return 1
-    agents = _launch_agents(Path.home() / "Library" / "LaunchAgents") if sys.platform == "darwin" else []
-    print(json.dumps(check(client_dir, processes, agents), ensure_ascii=False, indent=2))
+    folder = Path.home() / "Library" / "LaunchAgents"
+    agents, unreadable = _launch_agents(folder) if sys.platform == "darwin" else ([], 0)
+    print(json.dumps(check(client_dir, processes, agents, unreadable), ensure_ascii=False, indent=2))
     return 0
 
 

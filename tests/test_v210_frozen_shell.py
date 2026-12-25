@@ -190,6 +190,54 @@ def group_swap() -> None:
         assert_true(gone(pid), "客户端断开后不留子进程")
 
 
+def group_modern_client() -> None:
+    """新协议（Claude Code 2.1 起）：不发 initialize，并一直挂着 subscriptions/listen。"""
+    meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {}}
+    sub_key = "io.modelcontextprotocol/subscriptionId"
+    with tempfile.TemporaryDirectory() as tmp:
+        box = Box(tmp)
+        box.release("v1")
+        c = Client(box, init=False)
+        send = c.send
+        c.send = lambda method, params=None: send(method, {**(params or {}), "_meta": meta})
+        if "error" in c.wait(c.send("server/discover")):
+            print("  [SKIP] 本机 mcp 版本不支持新协议")
+            c.close()
+            return
+        c.raw({"jsonrpc": "2.0", "id": "listen:0", "method": "subscriptions/listen",
+               "params": {"_meta": meta, "notifications": {"toolsListChanged": True}}})
+        assert_eq(c.notes.get(timeout=20)["method"], "notifications/subscriptions/acknowledged", "订阅已确认")
+        first = c.tool()
+        box.release("v2", NEW_TOOL)
+        c.until("v2")
+        assert_true(gone(first["pid"]), "长期挂着的订阅不会拖住旧版进程")
+        note = c.notes.get(timeout=5)
+        assert_eq((note["method"], note["params"]["_meta"][sub_key]), ("notifications/tools/list_changed", "listen:0"),
+                  "新增工具按订阅通知客户端")
+        assert_eq(c.tool("brand_new_tool", x="1")["tool"], "brand_new_tool", "新增工具可以调用")
+        time.sleep(1)
+        assert_true(c.notes.empty() and "listen:0" not in c.replies, "续订对客户端无感：没有重复确认，订阅也没有被结束")
+
+        c.wait(c.start_tool("delete_file", file_key="k"))
+        assert_eq(c.tool()["tag"], "v2", "崩溃重启后恢复")
+        box.release("v3")
+        pid = c.until("v3")["pid"]
+        assert_eq(c.notes.get(timeout=5)["method"], "notifications/tools/list_changed", "崩溃重启后订阅仍然有效")
+        c.notify("notifications/cancelled", {"requestId": "listen:0", "_meta": meta})
+        time.sleep(0.5)
+        box.release("v4", NEW_TOOL)
+        c.until("v4")
+        time.sleep(1)
+        assert_true(gone(pid) and c.notes.empty(), "取消订阅后不再通知")
+        box.force("no-tools", lambda d: (d / "mcp_shell.py").write_text(
+            (d / "mcp_shell.py").read_text(encoding="utf-8").replace("@mcp.tool()", ""), encoding="utf-8"))
+        time.sleep(5)
+        assert_eq(c.tool()["tag"], "v4", "新协议下，没有工具的坏版本同样不切换")
+        c.close()
+
+
 def group_bad_version() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         box = Box(tmp)
@@ -406,6 +454,10 @@ def group_notice_and_entries() -> None:
                         ("codex_external_exec.py", "legacy_entry")}, "区分固定入口、待换新的进程和旧入口")
         elsewhere = entry_check.check(d, [(now, "python /elsewhere/client/watch_launcher.py --task-id SECRET")], [])
         assert_true(not elsewhere["entries"] and "--client-dir" in elsewhere["warning"], "查错目录时明确提示，不会误报没有问题")
+        shell = entry_check.check(d, [(now, f"/bin/zsh -c exec {d / 'old.py'}; /x/watch_launcher.py"),
+                                      (now, f"powershell.exe -Command {d / 'old.py'}")], [], 2)
+        assert_true(not shell["entries"] and "warning" not in shell, "shell 命令文本里提到脚本名不算运行中的入口")
+        assert_true("2 个" in shell["incomplete"], "有读不了的 launchd 配置时说明检查不完整")
         real = subprocess.run([sys.executable, str(CLIENT_DIR / "entry_check.py"), "--client-dir", str(CLIENT_DIR)],
                               capture_output=True, timeout=90, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         assert_true(json.loads(real.stdout)["scanned_processes"] > 5, "能读到本机真实进程列表")

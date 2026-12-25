@@ -8,6 +8,7 @@ Agent Bridge Local MCP Server —— 固定外壳（stdio 转发）
 - 换版时先启动新版、重放客户端的 initialize 并确认能列出工具，再把新请求交给它；
   旧版处理完手头的请求才退出，所以正在执行的调用不会中断。
 - 新版起不来就继续用旧版；首次启动时依次尝试当前快照、上一版快照、client/ 源码。
+- 新协议客户端会一直挂着 subscriptions/listen 请求。它属于连接而不是某个版本：换版时由外壳在新版上续订。
 - 子进程意外退出时，未完成的调用返回“结果未知”，绝不自动重发（可能已经发帖或上传）。
 """
 
@@ -38,6 +39,9 @@ EXIT_GRACE_SEC = 5.0
 STABLE_SEC = 60.0
 MAX_CRASHES = 3
 INTERNAL_ID = "agent-bridge-outer-"
+LISTEN = "subscriptions/listen"
+LISTEN_ACK = "notifications/subscriptions/acknowledged"
+SUB_ID = "io.modelcontextprotocol/subscriptionId"
 
 
 def _log(msg: str) -> None:
@@ -129,7 +133,8 @@ class _Child:
             self.send(_encode({"jsonrpc": "2.0", "method": "notifications/initialized"}))
         res = self.ask("tools/list", {"_meta": meta} if meta else {}, deadline).get("result")
         self.tools = (res or {}).get("tools")
-        if init is not None and not self.tools:
+        # 没有初始化就报错是正常的（旧协议）；能列工具却是空的，或初始化后仍列不出，都是坏版本
+        if (init is not None or res is not None) and not self.tools:
             raise RuntimeError("没有返回任何工具")
 
     def kill(self) -> None:
@@ -176,6 +181,9 @@ class _Outer:
         self.start_error = ""
         self.fails: dict[str, tuple[int, float]] = {}  # 版本 -> (失败次数, 此时刻之后可再试)
         self.child_requests: dict[str, _Child] = {}
+        self.listens: dict[str, dict[str, Any]] = {}  # 客户端仍挂着的订阅：id -> 原请求
+        self.acked: set[str] = set()  # 已向客户端确认过的订阅
+        self.tools: Any = None  # 客户端目前可能看到的工具列表
         self.warning = ""
         self.stopping = False
 
@@ -192,7 +200,45 @@ class _Outer:
     def emit_error(self, raw_id: Any, text: str) -> None:
         self.emit(_encode({"jsonrpc": "2.0", "id": raw_id, "error": {"code": -32000, "message": text}}))
 
+    def _drop_listen_message(self, child: _Child, msg: dict[str, Any]) -> bool:
+        """续订对客户端应当是无感的：旧版结束订阅的消息、新版重复的确认都不转发。"""
+        if "id" in msg and "method" not in msg:
+            key = _key(msg["id"])
+            if key not in self.listens:
+                return False
+            if child is not self.current:
+                return True
+            del self.listens[key]  # 服务端主动结束了订阅
+            self.acked.discard(key)
+            child.inflight[key] = {"id": msg["id"], "method": LISTEN}
+            return False
+        params = msg.get("params")
+        meta = params.get("_meta") if isinstance(params, dict) else None
+        if "id" in msg or not isinstance(meta, dict) or SUB_ID not in meta:
+            return False
+        key = _key(meta[SUB_ID])
+        if key not in self.listens or child is not self.current:
+            return True
+        if msg.get("method") == LISTEN_ACK:
+            if key in self.acked:
+                return True
+            self.acked.add(key)
+        return False
+
+    def _notify_tools_changed(self) -> None:
+        note: dict[str, Any] = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+        if self.init is not None:
+            self.emit(_encode(note))
+        for req in self.listens.values():
+            wants = (req.get("params") or {}).get("notifications")
+            if isinstance(wants, dict) and wants.get("toolsListChanged"):
+                self.emit(_encode({**note, "params": {"_meta": {SUB_ID: req["id"]}}}))
+
     def from_child(self, child: _Child, msg: Any, raw: bytes) -> None:
+        if isinstance(msg, dict):
+            with self.cond:
+                if self._drop_listen_message(child, msg):
+                    return
         if isinstance(msg, dict) and "id" in msg:
             with self.cond:
                 if "method" in msg:
@@ -340,15 +386,21 @@ class _Outer:
             self.warning = "" if new.version == active else f"当前版本 {active} 启动失败，暂用 {new.version}，功能不受影响。"
             if fresh:
                 self.init_pending = False
+                self.listens.clear()
+                self.acked.clear()
                 reply = {**new.init_result, "id": init["id"]}
                 caps = (reply.get("result") or {}).get("capabilities")
                 if isinstance(caps, dict) and isinstance(caps.get("tools"), dict):
                     caps["tools"]["listChanged"] = True  # 换版后工具可能变化，由外壳负责通知
                 self.emit(_encode(reply))
-            elif old is not None:
-                _log(f"MCP 服务已自动换到 {new.version}")
-                if init is not None and new.tools != old.tools:
-                    self.emit(_encode({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
+            else:
+                if old is not None:
+                    _log(f"MCP 服务已自动换到 {new.version}")
+                for req in self.listens.values():
+                    new.send(_encode(req))
+                if self.tools is not None and new.tools != self.tools:
+                    self._notify_tools_changed()
+            self.tools = new.tools
             self.cond.notify_all()
 
     def supervise(self) -> None:
@@ -392,6 +444,11 @@ class _Outer:
         if method == "notifications/cancelled":
             key = _key(params.get("requestId"))
             with self.cond:
+                if self.listens.pop(key, None):
+                    self.acked.discard(key)
+                    if self.current is not None:
+                        self.current.send(raw)
+                    return
                 for child in [self.current, *self.retired]:
                     if child is not None and child.inflight.pop(key, None):
                         child.send(raw)
@@ -416,7 +473,9 @@ class _Outer:
                         self.emit_error(request["id"], f"agent-bridge 服务暂时无法启动，本次调用未执行（{self.start_error}）")
                     return
             child = self.current
-            if request is not None:
+            if request is not None and request.get("method") == LISTEN:
+                self.listens[_key(request["id"])] = request
+            elif request is not None:
                 child.inflight[_key(request["id"])] = {"id": request["id"], "method": request.get("method")}
             child.send(raw)  # 写失败说明进程已退出，child_gone 会答复这个请求
 
