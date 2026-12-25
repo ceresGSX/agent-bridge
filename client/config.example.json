@@ -18,10 +18,8 @@
     "task_timeout_sec": 1800
   },
   "auth": {
-    "max_tier": "L1",
+    "mode": "readonly",
     "allowed_dir": "",
-    "valid_until": "",
-    "direct_reply": false,
     "tasks": {}
   },
   "auto_upgrade": {
