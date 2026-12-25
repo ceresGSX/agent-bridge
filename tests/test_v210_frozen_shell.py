@@ -210,7 +210,9 @@ def group_modern_client() -> None:
                "params": {"_meta": meta, "notifications": {"toolsListChanged": True}}})
         assert_eq(c.notes.get(timeout=20)["method"], "notifications/subscriptions/acknowledged", "订阅已确认")
         first = c.tool()
-        box.release("v2", NEW_TOOL)
+        announce = ("from mcp.server.mcpserver import Context\n\n\n@mcp.tool()\nasync def announce(ctx: Context) -> str:\n"
+                    "    await ctx.notify_tools_changed()\n    return '{}'\n\n\n")
+        box.release("v2", NEW_TOOL + announce)
         c.until("v2")
         assert_true(gone(first["pid"]), "长期挂着的订阅不会拖住旧版进程")
         note = c.notes.get(timeout=5)
@@ -219,6 +221,8 @@ def group_modern_client() -> None:
         assert_eq(c.tool("brand_new_tool", x="1")["tool"], "brand_new_tool", "新增工具可以调用")
         time.sleep(1)
         assert_true(c.notes.empty() and "listen:0" not in c.replies, "续订对客户端无感：没有重复确认，订阅也没有被结束")
+        c.tool("announce")
+        assert_eq(c.notes.get(timeout=5)["params"]["_meta"][sub_key], "listen:0", "新版服务自己发出的事件也能送达：订阅确已续到新版")
 
         c.wait(c.start_tool("delete_file", file_key="k"))
         assert_eq(c.tool()["tag"], "v2", "崩溃重启后恢复")
