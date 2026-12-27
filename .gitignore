@@ -8,6 +8,8 @@ venv/
 client/config.json
 client/config.*.json
 !client/config.example.json
+client/config*.json.bak.*
+client/.config*.json.tmp.*
 client/downloads/
 client/.watch_state/
 client/versions/

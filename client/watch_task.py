@@ -289,6 +289,10 @@ def should_wake_for_message(
     if "waiting_on" in msg and isinstance(msg["waiting_on"], list):
         wo = [str(x).strip() for x in msg["waiting_on"] if str(x).strip()]
         if len(wo) == 0:
+            # 带附件的消息（如补丁、报告）即使误标 waiting_on=[] 也不静音吞掉
+            atts = msg.get("attachments")
+            if isinstance(atts, list) and len(atts) > 0:
+                return True, "has_attachments"
             return False, "explicit_empty_waiting_on"
         if my_agent_id in wo or "*" in wo or "all" in wo:
             return True, "message_waiting_on"

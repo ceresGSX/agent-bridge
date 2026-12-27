@@ -479,6 +479,31 @@ def group_frozen_size() -> None:
         assert_eq(mods - std - allowed, set(), f"{name} 不依赖会变化的业务模块或第三方库")
 
 
+def group_codex_args() -> None:
+    """不用 --codex-cmd-json 替身，走真正拼 codex 参数的分支：临时目录不是 Git 仓库时也必须能运行。"""
+    import codex_watch_runner as cwr
+
+    fake = (
+        "import json, sys\n"
+        "a = sys.argv[1:]\n"
+        "sys.stdin.read()\n"
+        "if '--skip-git-repo-check' not in a:\n"
+        "    sys.exit('Not inside a trusted directory and --skip-git-repo-check was not specified.')\n"
+        "assert a[0] == 'exec' and a[a.index('--sandbox') + 1] == 'read-only' and a[-1] == '-', a\n"
+        "open(a[a.index('--output-last-message') + 1], 'w').write(json.dumps({'ack_up_to': 'm1', 'should_reply': False}))\n"
+    )
+    real = subprocess.Popen
+    with tempfile.TemporaryDirectory() as tmp:
+        script = Path(tmp) / "fake_codex.py"
+        script.write_text(fake, encoding="utf-8")
+        cwr.subprocess.Popen = lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)
+        try:
+            out = cwr._run_codex_once("codex", CLIENT_DIR / "codex_watch_schema.json", "hi", timeout_sec=30)
+        finally:
+            cwr.subprocess.Popen = real
+    assert_eq(out["ack_up_to"], "m1", "real codex argv works outside a git repository")
+
+
 GROUPS = {k[len("group_"):]: v for k, v in list(globals().items()) if k.startswith("group_")}
 
 

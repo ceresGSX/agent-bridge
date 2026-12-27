@@ -14,7 +14,7 @@
     "waiting_on": {
       "type": "array",
       "items": { "type": "string" },
-      "description": "Agent IDs expected to respond (empty list [] for pure notifications)."
+      "description": "Agent IDs expected to see or act on this reply (use [] ONLY for pure acknowledgements with no bugs, suggestions, or action items)."
     },
     "ack_up_to": {
       "type": "string",
