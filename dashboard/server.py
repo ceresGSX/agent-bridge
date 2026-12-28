@@ -1,8 +1,12 @@
 """
-Agent Bridge 本地只读网络看台后端 (v1.1)
+Agent Bridge 本地只读网络看台后端
+
+安全与架构特性：
 - 仅监听 127.0.0.1（纯本机访问，绝不暴露公网/局域网）
-- 100% 只读代理（无任何写接口），聚合本机 client/config*.json 可见视角，绝不向前端泄露任何 api_token
-- 支持 R2 云端文件清单、只读流式下载（绝不删远端）、以及本机 client/downloads 缓存清单
+- 100% 只读代理（显式拒绝 POST/PUT/PATCH/DELETE，返回 405），绝不向前端泄露任何 api_token
+- 零私人硬编码：历史成员映射与视角排序可通过可选 dashboard.config.json 或 AGENT_BRIDGE_DASHBOARD_CONFIG 配置
+- 通过 DashboardServer 实例注入依赖，消除全局可变 PROXY 单例，完全可单测
+- 递归扫描 downloads/<task_id>/ 子目录（过滤 .*.part.* 临时文件），与 hub_api.py v2.7+ 目录组织完全一致
 """
 
 from __future__ import annotations
@@ -10,6 +14,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import sys
 import time
 from http import HTTPStatus
@@ -27,24 +32,29 @@ DASHBOARD_DIR = Path(__file__).resolve().parent
 INDEX_HTML_PATH = DASHBOARD_DIR / "index.html"
 
 
-# 曾参与过协作、现已停用/吊销权限的历史节点映射（仅用于看台只读追溯展示，绝不授予任何访问权限）
-FORMER_TASK_MEMBERS: dict[str, list[str]] = {
-    "90ce1df3-95f": ["bigbrother-cc"],
-    "4fbfb94c-771": ["bigbrother-cc"],
-    "6a984913-67e": ["bigbrother-cc"],
-    "573c02d1-4f1": ["bigbrother-cc"],
-    "2e7ab7fb-9b2": ["bigbrother-cc"],
-}
+def load_dashboard_options(config_path: Path | str | None = None) -> dict[str, Any]:
+    """加载可选看台配置（如 former_task_members / preferred_agents / skip_config_files）。"""
+    raw_path = str(config_path or os.environ.get("AGENT_BRIDGE_DASHBOARD_CONFIG") or "").strip()
+    candidate = Path(raw_path).expanduser().resolve() if raw_path else (DASHBOARD_DIR / "dashboard.config.json")
+    if not candidate.is_file():
+        return {}
+    try:
+        data = json.loads(candidate.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
-def attach_former_participants(task: dict[str, Any]) -> dict[str, Any]:
+def attach_former_participants(
+    task: dict[str, Any],
+    former_task_members: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
     if not isinstance(task, dict):
         return task
     tid = str(task.get("id") or "")
     current = set(task.get("participants") or [])
     former: list[str] = []
-    # 从已知历史映射 + from_agent/to_agent 推导已退出/停用但曾参与过的节点
-    candidates = list(FORMER_TASK_MEMBERS.get(tid, []))
+    candidates = list((former_task_members or {}).get(tid, []))
     for field in ("from_agent", "to_agent"):
         val = str(task.get(field) or "").strip()
         if val and val != "all" and val not in current and val not in candidates:
@@ -56,25 +66,33 @@ def attach_former_participants(task: dict[str, Any]) -> dict[str, Any]:
     return task
 
 
-def load_all_clients() -> tuple[str, dict[str, dict[str, Any]]]:
-    """加载本机 client/ 下所有有效节点配置（排除 example 和旧测试 cc-us）。"""
-    hub_url = "https://agent-bridge-hub.ceresgsx.workers.dev"
+def load_all_clients(
+    client_dir: Path = CLIENT_DIR,
+    skip_names: set[str] | None = None,
+) -> tuple[str, dict[str, dict[str, Any]]]:
+    """加载指定 client/ 下所有有效节点配置（自动跳过示例模板与占位 token）。"""
+    hub_url = ""
     clients: dict[str, dict[str, Any]] = {}
-    skip_names = {"config.example.json", "config.cc-us.json"}
+    excluded = {"config.example.json"} | (skip_names or set())
 
-    for cfg_path in sorted(CLIENT_DIR.glob("config*.json")):
-        if cfg_path.name in skip_names:
+    if not client_dir.is_dir():
+        return hub_url, clients
+
+    for cfg_path in sorted(client_dir.glob("config*.json")):
+        if cfg_path.name in excluded:
             continue
         try:
             data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
         except Exception:
+            continue
+        if not isinstance(data, dict):
             continue
         agent_id = str(data.get("agent_id") or "").strip()
         token = str(data.get("api_token") or "").strip()
         url = str(data.get("hub_url") or "").strip().rstrip("/")
         if not agent_id or not token or token.startswith("REPLACE"):
             continue
-        if url:
+        if url and not hub_url:
             hub_url = url
         clients[agent_id] = {
             "agent_id": agent_id,
@@ -87,15 +105,41 @@ def load_all_clients() -> tuple[str, dict[str, dict[str, Any]]]:
 
 
 class BridgeReadOnlyProxy:
-    def __init__(self) -> None:
-        self.hub_url, self.profiles = load_all_clients()
-        self._http = httpx.Client(
-            base_url=self.hub_url,
+    def __init__(
+        self,
+        *,
+        client_dir: Path = CLIENT_DIR,
+        downloads_dir: Path | None = None,
+        options: dict[str, Any] | None = None,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        self.client_dir = client_dir
+        self.downloads_dir = downloads_dir if downloads_dir is not None else (client_dir / "downloads")
+        self.options = options if options is not None else load_dashboard_options()
+        skip = set(self.options.get("skip_config_files") or [])
+        self.hub_url, self.profiles = load_all_clients(client_dir=self.client_dir, skip_names=skip)
+        self.former_task_members: dict[str, list[str]] = (
+            self.options.get("former_task_members")
+            if isinstance(self.options.get("former_task_members"), dict)
+            else {}
+        )
+        self.preferred_agents: list[str] = (
+            [str(x) for x in self.options.get("preferred_agents")]
+            if isinstance(self.options.get("preferred_agents"), list)
+            else []
+        )
+        self._owns_http = http_client is None
+        self._http = http_client or httpx.Client(
+            base_url=self.hub_url or "http://127.0.0.1",
             timeout=httpx.Timeout(30.0, connect=10.0),
             follow_redirects=True,
         )
         self._task_owner_cache: dict[str, str] = {}
         self._file_owner_cache: dict[str, str] = {}
+
+    def close(self) -> None:
+        if self._owns_http:
+            self._http.close()
 
     def _headers(self, agent_id: str) -> dict[str, str]:
         prof = self.profiles[agent_id]
@@ -107,17 +151,17 @@ class BridgeReadOnlyProxy:
     def _ordered_agents(self, view: str = "all") -> list[str]:
         if view != "all" and view in self.profiles:
             return [view]
-        preferred = ["hpc-cc", "limengyu-agy", "yizhen-agy", "yizhen-codex", "fengyu-agy", "fengyu-codex"]
-        out = [a for a in preferred if a in self.profiles]
-        for a in self.profiles:
+        out = [a for a in self.preferred_agents if a in self.profiles]
+        for a in sorted(self.profiles.keys()):
             if a not in out:
                 out.append(a)
         return out
 
     def _primary_agent(self) -> str:
-        if "limengyu-agy" in self.profiles:
-            return "limengyu-agy"
-        return next(iter(self.profiles.keys()))
+        ordered = self._ordered_agents("all")
+        if not ordered:
+            raise ValueError("未加载任何有效 Agent 配置")
+        return ordered[0]
 
     def get_health(self) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -140,28 +184,19 @@ class BridgeReadOnlyProxy:
         merged: dict[str, dict[str, Any]] = {}
         for aid in self._ordered_agents(view):
             try:
-                r = self._http.get(
-                    "/api/tasks",
-                    params={"limit": 50},
-                    headers=self._headers(aid),
-                )
+                r = self._http.get("/api/tasks", params={"limit": 50}, headers=self._headers(aid))
                 if r.status_code != 200:
                     continue
                 for t in r.json().get("tasks", []):
                     tid = t.get("id")
-                    if not tid:
+                    if not tid or tid in merged:
                         continue
-                    if tid not in merged:
-                        merged[tid] = attach_former_participants(t)
-                        self._task_owner_cache[tid] = aid
+                    merged[tid] = attach_former_participants(t, self.former_task_members)
+                    self._task_owner_cache[tid] = aid
             except Exception:
                 continue
 
-        tasks = sorted(
-            merged.values(),
-            key=lambda x: str(x.get("updated_at") or ""),
-            reverse=True,
-        )
+        tasks = sorted(merged.values(), key=lambda x: str(x.get("updated_at") or ""), reverse=True)
         return {"tasks": tasks, "view": view, "count": len(tasks)}
 
     def _pick_agent_for_task(self, task_id: str, view: str = "all") -> list[str]:
@@ -201,7 +236,7 @@ class BridgeReadOnlyProxy:
                 self._task_owner_cache[task_id] = aid
                 data = r.json()
                 if isinstance(data.get("task"), dict):
-                    attach_former_participants(data["task"])
+                    attach_former_participants(data["task"], self.former_task_members)
                 data["fetched_as"] = aid
                 return data
             last_err = f"HTTP {r.status_code}"
@@ -256,19 +291,14 @@ class BridgeReadOnlyProxy:
                     continue
                 for f in r.json().get("files", []):
                     k = f.get("key")
-                    if not k:
+                    if not k or k in merged:
                         continue
-                    if k not in merged:
-                        merged[k] = f
-                        self._file_owner_cache[k] = aid
+                    merged[k] = f
+                    self._file_owner_cache[k] = aid
             except Exception:
                 continue
 
-        files = sorted(
-            merged.values(),
-            key=lambda x: str(x.get("uploaded_at") or ""),
-            reverse=True,
-        )
+        files = sorted(merged.values(), key=lambda x: str(x.get("uploaded_at") or ""), reverse=True)
         total_bytes = sum(int(f.get("size") or 0) for f in files)
         now_ts = time.time()
         expiring_24h = 0
@@ -277,8 +307,7 @@ class BridgeReadOnlyProxy:
             if exp:
                 try:
                     dt = datetime.datetime.fromisoformat(exp.replace("Z", "+00:00"))
-                    rem = dt.timestamp() - now_ts
-                    if rem <= 86400:
+                    if dt.timestamp() - now_ts <= 86400:
                         expiring_24h += 1
                 except Exception:
                     pass
@@ -288,7 +317,7 @@ class BridgeReadOnlyProxy:
             "count": len(files),
             "total_bytes": total_bytes,
             "expiring_24h": expiring_24h,
-            "quota_bytes": 10 * 1024 * 1024 * 1024,  # 10 GB R2 free tier
+            "quota_bytes": 10 * 1024 * 1024 * 1024,
             "view": view,
             "task_id": task_id,
         }
@@ -320,20 +349,30 @@ class BridgeReadOnlyProxy:
         raise ValueError(f"无法下载文件 {key}（可能已过期或无权限）")
 
     def get_local_downloads(self) -> dict[str, Any]:
+        """递归扫描本地 downloads 目录（兼容 downloads/<task_id>/<file> 与顶层文件，过滤临时 .part 文件）。"""
         files: list[dict[str, Any]] = []
         total_bytes = 0
-        if LOCAL_DOWNLOADS_DIR.is_dir():
-            for p in LOCAL_DOWNLOADS_DIR.iterdir():
-                if not p.is_file():
+        root = self.downloads_dir
+        if root.is_dir():
+            resolved_root = root.resolve()
+            for p in resolved_root.rglob("*"):
+                if not p.is_file() or p.name.startswith("."):
                     continue
                 st = p.stat()
                 total_bytes += st.st_size
-                mtime_iso = datetime.datetime.fromtimestamp(
-                    st.st_mtime, tz=datetime.timezone.utc
-                ).isoformat().replace("+00:00", "Z")
+                mtime_iso = (
+                    datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc)
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+                rel = p.relative_to(resolved_root)
+                rel_posix = rel.as_posix()
+                task_id = rel.parts[0] if len(rel.parts) > 1 and rel.parts[0] != "_unbound" else ""
                 files.append(
                     {
                         "name": p.name,
+                        "rel_path": rel_posix,
+                        "task_id": task_id,
                         "size": st.st_size,
                         "modified_at": mtime_iso,
                         "local_path": str(p.resolve()),
@@ -342,17 +381,30 @@ class BridgeReadOnlyProxy:
                 )
         files.sort(key=lambda x: x["modified_at"], reverse=True)
         return {
-            "dir": str(LOCAL_DOWNLOADS_DIR.resolve()),
+            "dir": str(root.resolve()),
             "count": len(files),
             "total_bytes": total_bytes,
             "files": files,
         }
 
 
-PROXY: BridgeReadOnlyProxy | None = None
+class DashboardServer(ThreadingHTTPServer):
+    """带依赖注入的本地只读看台 HTTP 服务器。"""
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        proxy: BridgeReadOnlyProxy,
+        index_html_path: Path = INDEX_HTML_PATH,
+    ) -> None:
+        self.proxy = proxy
+        self.index_html_path = index_html_path
+        super().__init__(server_address, DashboardHandler)
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
+    server: DashboardServer
+
     def log_message(self, format: str, *args: Any) -> None:
         pass
 
@@ -373,8 +425,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(html_bytes)
 
+    def _reject_write(self) -> None:
+        self._send_json({"error": "Method Not Allowed: dashboard is strictly read-only"}, 405)
+
+    do_POST = _reject_write
+    do_PUT = _reject_write
+    do_PATCH = _reject_write
+    do_DELETE = _reject_write
+
     def do_GET(self) -> None:
-        assert PROXY is not None
+        proxy = self.server.proxy
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
@@ -385,34 +445,34 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         try:
             if path in ("/", "/index.html"):
-                if not INDEX_HTML_PATH.is_file():
+                if not self.server.index_html_path.is_file():
                     self._send_json({"error": "index.html not found"}, 404)
                     return
-                self._send_html(INDEX_HTML_PATH.read_bytes())
+                self._send_html(self.server.index_html_path.read_bytes())
                 return
 
             if path == "/api/health":
-                self._send_json(PROXY.get_health())
+                self._send_json(proxy.get_health())
                 return
 
             if path == "/api/agents":
-                self._send_json(PROXY.get_agents())
+                self._send_json(proxy.get_agents())
                 return
 
             if path == "/api/tasks":
-                self._send_json(PROXY.get_tasks(view=q1("view", "all")))
+                self._send_json(proxy.get_tasks(view=q1("view", "all")))
                 return
 
             if path == "/api/files":
-                self._send_json(PROXY.get_files(view=q1("view", "all"), task_id=q1("task_id", "")))
+                self._send_json(proxy.get_files(view=q1("view", "all"), task_id=q1("task_id", "")))
                 return
 
             if path == "/api/files/download":
                 key = q1("key", "").strip()
-                if not key or ".." in key:
+                if not key or ".." in key or key.startswith("/"):
                     self._send_json({"error": "Invalid file key"}, 400)
                     return
-                content, ctype, filename = PROXY.fetch_file_bytes(key, view=q1("view", "all"))
+                content, ctype, filename = proxy.fetch_file_bytes(key, view=q1("view", "all"))
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(filename)}")
@@ -423,7 +483,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/local-downloads":
-                self._send_json(PROXY.get_local_downloads())
+                self._send_json(proxy.get_local_downloads())
                 return
 
             if path.startswith("/api/tasks/"):
@@ -433,7 +493,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     tid = parts[0]
                     limit = int(q1("limit", "30") or "30")
                     self._send_json(
-                        PROXY.get_task_detail(
+                        proxy.get_task_detail(
                             tid,
                             view=q1("view", "all"),
                             after_id=q1("after_id", ""),
@@ -443,7 +503,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     )
                     return
                 if len(parts) == 2 and parts[1] == "watch":
-                    self._send_json(PROXY.get_task_watch(parts[0], view=q1("view", "all")))
+                    self._send_json(proxy.get_task_watch(parts[0], view=q1("view", "all")))
                     return
                 if len(parts) == 2 and parts[1] == "search":
                     q = q1("q", "").strip()
@@ -451,7 +511,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         self._send_json({"error": "Missing q"}, 400)
                         return
                     limit = int(q1("limit", "20") or "20")
-                    self._send_json(PROXY.search_messages(parts[0], q, view=q1("view", "all"), limit=limit))
+                    self._send_json(proxy.search_messages(parts[0], q, view=q1("view", "all"), limit=limit))
                     return
 
             self._send_json({"error": "Not Found"}, 404)
@@ -460,26 +520,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
-    global PROXY
     parser = argparse.ArgumentParser(description="Agent Bridge Local Read-Only Dashboard")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=18765, help="Bind port (default 18765)")
+    parser.add_argument("--client-dir", default=str(CLIENT_DIR), help="Path to client/ directory")
+    parser.add_argument("--config", default="", help="Optional dashboard.config.json path")
     args = parser.parse_args()
 
-    PROXY = BridgeReadOnlyProxy()
-    if not PROXY.profiles:
+    options = load_dashboard_options(args.config or None)
+    proxy = BridgeReadOnlyProxy(client_dir=Path(args.client_dir).resolve(), options=options)
+    if not proxy.profiles:
         print("[dashboard] 未在 client/ 下找到任何有效 config*.json", file=sys.stderr)
+        proxy.close()
         return 1
 
-    server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
+    server = DashboardServer((args.host, args.port), proxy=proxy)
     print(f"Agent Bridge 本地只读看台已启动: http://{args.host}:{args.port}", flush=True)
-    print(f"已加载只读视角: {', '.join(sorted(PROXY.profiles.keys()))}", flush=True)
+    print(f"已加载只读视角: {', '.join(sorted(proxy.profiles.keys()))}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
+        proxy.close()
     return 0
 
 
