@@ -4,7 +4,7 @@
 
 export const HUB_VERSION = "v2.12.0";
 // 客户端升级时再把推荐版本改成新版本号，避免客户端还没发版就一直提醒更新
-export const RECOMMENDED_CLIENT_VERSION = "v2.11.1";
+export const RECOMMENDED_CLIENT_VERSION = "v2.12.0";
 // 可选：已签名发布的代码 commit。只提示客户端提前检查，客户端仍以本机公钥验签为准。
 export const RELEASE_COMMIT = "";
 export const MIN_CLIENT_VERSION = "v2.2.0";
