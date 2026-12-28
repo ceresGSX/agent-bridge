@@ -7,18 +7,17 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "client"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import real_hub  # noqa: E402
+from client_box import ME, Box, answer, assert_eq, assert_true  # noqa: E402
+
+import codex_watch_runner  # noqa: E402
 import mcp_core  # noqa: E402
 import watch_task  # noqa: E402
-
-
-def assert_eq(got, want, label: str) -> None:
-    if got != want:
-        raise AssertionError(f"[FAIL] {label}: got={got!r}, want={want!r}")
-    print(f"  [PASS] {label}")
 
 
 def mentions() -> None:
@@ -50,9 +49,51 @@ def mentions() -> None:
         assert_eq(warned, named or others, f"发帖提醒：{text}")
 
 
+def post_conflict(root: Path, hub: real_hub.RealHub) -> None:
+    print("2. 发帖遇到 409 不算已回复")
+    b = Box(root, "conflict", hub)
+    b.watch()
+    mid = b.say("请回复")
+    import hub_api
+
+    other = hub_api.HubClient({"hub_url": hub.url, "api_token": "tb", "agent_id": ME})
+    other.post_message(b.task, "先前的内容", client_message_id=codex_watch_runner._deterministic_client_msg_id(ME, b.task, mid), waiting_on=[])
+    other.close()
+    res = b.runner(answer(mid, "新的内容"))
+    assert_eq((res["replied"], b.posts()), (False, ["先前的内容"]), "没有发出去就不报告已回复")
+    assert_eq(b.pending(), [(mid, "post_conflict")], "登记待人工处理")
+    assert_true("新的内容" in Path(res["draft_path"]).read_text(encoding="utf-8"), "没发出去的内容留在本机草稿里")
+    assert_eq((b.cursor(), b.member()["work_state"]), (mid, "waiting_human"), "推进游标，Hub 上可见")
+    b.close()
+
+
+def auth_failure(root: Path, hub: real_hub.RealHub) -> None:
+    print("3. 令牌失效时停下，不无限重试")
+    b = Box(root, "auth", hub)
+    b.watch()
+    b.patch("codex_watch_runner.py", "AUTH_RETRY_SEC = 15", "AUTH_RETRY_SEC = 0")
+    hub.control(tokens={"ta": "a"})
+    res = b.runner(None, "--max-runtime", "10", rc=3)
+    assert_eq((res["event"], res["status_code"], res["attempts"]), ("fatal_auth_error", 403, 3), "连续 3 次后以退出码 3 结束，并说明原因")
+    assert_true("api_token" in res["detail"], "告诉机主该检查什么")
+    assert_eq(b.model_calls(), 0, "没有调用模型")
+    hub.control(tokens={"ta": "a", "tb": "b", "tc": "c"})
+    mid = b.say("恢复后")
+    assert_eq(b.runner(answer(mid, "好"))["replied"], True, "换好令牌后重新启动即可继续")
+    b.close()
+
+
 def main() -> int:
     print("=== runner 与点名判断 ===")
     mentions()
+    why = real_hub.unavailable()
+    if why:
+        print(f"  [跳过] 2、3 需要真实 Hub：{why}")
+        print("PARTLY SKIPPED: 只运行了不需要 Hub 的部分")
+        return 0
+    with tempfile.TemporaryDirectory() as tmp, real_hub.RealHub() as hub:
+        post_conflict(Path(tmp), hub)
+        auth_failure(Path(tmp), hub)
     print("ALL RUNNER TESTS PASSED!")
     return 0
 

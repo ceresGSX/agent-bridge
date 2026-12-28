@@ -51,6 +51,8 @@ import watch_task  # noqa: E402
 SCHEMA_FILENAME = "codex_watch_schema.json"
 MAX_BATCH_RETRIES = 3
 RETRY_BACKOFFS = (15, 45, 120)
+MAX_AUTH_FAILURES = 3  # 令牌被拒绝时最多连续试几次；多试两次是为了排除网络侧偶发的 403
+AUTH_RETRY_SEC = 15
 PARENT_ENV = "AGENT_BRIDGE_RUNNER_PARENT"
 
 
@@ -272,6 +274,15 @@ def _save_retry_counts(state_dir: Path, agent_id: str, task_id: str, counts: dic
     os.replace(tmp, p)
 
 
+def _auth_error_status(watch_output: str) -> int:
+    """watch_task 因令牌无效退出时返回 401 或 403，否则返回 0。"""
+    try:
+        data = json.loads(watch_output)
+        return int(data["status_code"]) if data.get("event") == "fatal_auth_error" else 0
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return 0
+
+
 def _read_back(f: Any) -> str:
     """读回子进程写入临时文件的输出。"""
     f.seek(0)
@@ -477,6 +488,7 @@ def main() -> int:
 
     batch_failures = _load_retry_counts(state_dir, agent_id, args.task_id)
     max_retries = max(1, int(args.max_retries))
+    auth_failures = 0
 
     def _set_active_child(p: subprocess.Popen | None) -> None:
         nonlocal active_child
@@ -564,6 +576,8 @@ def main() -> int:
                 if stopping:
                     return stop_code
 
+                if rc != 3:
+                    auth_failures = 0
                 if rc == 4:
                     print(w_stdout or json.dumps({"event": "already_running", "task_id": args.task_id}))
                     return 4
@@ -578,9 +592,26 @@ def main() -> int:
                         f"[codex_watch_runner] watch_launcher exited {rc}: {(w_stderr or w_stdout).strip()}",
                         file=sys.stderr,
                     )
+                    status = _auth_error_status(w_stdout)
+                    auth_failures = auth_failures + 1 if status else 0
+                    if auth_failures >= MAX_AUTH_FAILURES:
+                        print(
+                            json.dumps(
+                                {
+                                    "ok": False,
+                                    "event": "fatal_auth_error",
+                                    "task_id": args.task_id,
+                                    "status_code": status,
+                                    "attempts": auth_failures,
+                                    "detail": "Hub 拒绝了本机令牌，已停止监听。请机主检查 config.json 里的 api_token，改好后重新启动",
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                        return 3
                     if args.once:
                         return rc
-                    time.sleep(15)
+                    time.sleep(AUTH_RETRY_SEC if status else 15)
                     continue
 
                 wake_payload = json.loads(w_stdout.strip())
@@ -686,6 +717,7 @@ def main() -> int:
                 fresh_direct_reply = mcp_core.unattended_reply_allowed(fresh_cfg, args.task_id)
 
                 posted_msg = None
+                conflicted = False
                 draft_saved_path = ""
                 wants_reply = result.get("should_reply") is True and bool(str(result.get("reply") or "").strip())
                 if wants_reply:
@@ -701,7 +733,9 @@ def main() -> int:
                             client_message_id=cmid,
                             last_acked_message_id=ack_id,
                         )
-                    else:
+                        if posted_msg.get("conflict"):  # 409 不抛错：这次的内容没有发出去
+                            conflicted, posted_msg = True, None
+                    if posted_msg is None:
                         # 无人值守发帖未开启、已撤销或已过期：代码层硬拦截，绝不发帖，落盘草稿等机主审批
                         dp = _save_pending_draft(
                             state_dir,
@@ -712,7 +746,7 @@ def main() -> int:
                                 "ack_up_to": ack_id,
                                 "reply": reply_text,
                                 "waiting_on": waiting_on,
-                                "reason": "无人值守发帖未获许可（未开启、已撤销或已过期）",
+                                "reason": "同一批消息已发过不同内容的回复" if conflicted else "无人值守发帖未获许可（未开启、已撤销或已过期）",
                                 "created_at": runtime_versions.now_utc_iso(),
                             },
                         )
@@ -728,7 +762,7 @@ def main() -> int:
                 elif posted_msg is None:
                     pending_msgs = named
                 if pending_msgs:
-                    reason = "draft_saved" if draft_saved_path else "needs_human" if needs_human else "no_reply"
+                    reason = "post_conflict" if conflicted else "draft_saved" if draft_saved_path else "needs_human" if needs_human else "no_reply"
                     watch_task.add_pending_human(
                         state_dir, agent_id, args.task_id, pending_msgs, reason,
                         str(result.get("blocked_reason") or "").strip(), draft_saved_path,
