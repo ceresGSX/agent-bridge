@@ -540,9 +540,16 @@ def main() -> int:
                 batch_ids = [str(m.get("id") or "") for m in msgs if str(m.get("id") or "")]
                 batch_key = batch_ids[-1] if batch_ids else str(wake_payload.get("suggested_ack_id") or "")
 
+                try:
+                    resolved = task_store.load_pending_human(state_dir, agent_id, args.task_id)["resolved"]
+                except task_store.StateCorrupt as exc:
+                    # 没法登记待办就不能保证不漏，也不知道人工确认过什么：在调用模型和发帖之前停下
+                    print(json.dumps({"ok": False, "event": "state_corrupt", "task_id": args.task_id,
+                                      "detail": f"待办清单损坏，已停止。请机主查看并移走该文件后重新启动：{exc}"}, ensure_ascii=False))
+                    return 3
+
                 # 若持久化计数显示该批次此前已达失败上限（例如 launchd 重启 runner），直接拦截退出，绝不再烧额度
                 if batch_key and batch_failures.get(batch_key, 0) >= max_retries:
-                    resolved = task_store.load_pending_human(state_dir, agent_id, args.task_id)["resolved"]
                     if batch_ids and all(mid in resolved for mid in batch_ids):
                         # 整批都已由人工确认处理：直接推进游标继续监听，不再调用模型
                         _ack_explicit(client_dir, cfg_path, args.task_id, args.subscription, state_dir, batch_key)
@@ -572,19 +579,7 @@ def main() -> int:
 
                 # 发帖前若已有上次崩溃落盘的同批次合法草稿，先重新校验 ack_up_to 有效才复用，无效直接清理
                 inflight_path = task_store.draft_file_path(state_dir, agent_id, args.task_id, "inflight_reply")
-                result: dict[str, Any] | None = None
-                if inflight_path.is_file():
-                    try:
-                        saved = json.loads(inflight_path.read_text(encoding="utf-8"))
-                        cand = saved.get("result") if isinstance(saved, dict) and saved.get("batch_key") == batch_key else None
-                        cand_ack = str((cand or {}).get("ack_up_to") or "").strip() if isinstance(cand, dict) else ""
-                        if isinstance(cand, dict) and cand_ack and (not batch_ids or cand_ack in batch_ids):
-                            result = cand
-                        else:
-                            inflight_path.unlink(missing_ok=True)
-                    except Exception:
-                        inflight_path.unlink(missing_ok=True)
-
+                result = task_store.load_inflight(inflight_path, batch_key, batch_ids)
                 if result is None:
                     # 无人值守始终按 L1 运行；能否自动发帖与 get_watch_plan 用同一个判断
                     tier, eff_dir, eff_until, _, _ = mcp_core._resolve_local_auth(cfg, args.task_id, "L1", "", "")
@@ -609,13 +604,7 @@ def main() -> int:
                         raise ValueError(
                             f"模型返回的 ack_up_to={raw_ack_pre!r} 不在本次唤醒批次 {batch_ids!r} 内，已保留 pending_events 拒绝盲目跳过"
                         )
-                    inflight_path.parent.mkdir(parents=True, exist_ok=True)
-                    tmp_inf = inflight_path.with_suffix(f".tmp.{uuid.uuid4().hex[:6]}")
-                    tmp_inf.write_text(
-                        json.dumps({"batch_key": batch_key, "result": result}, ensure_ascii=False, indent=2),
-                        encoding="utf-8",
-                    )
-                    os.replace(tmp_inf, inflight_path)
+                    task_store.save_inflight(inflight_path, batch_key, result)
 
                 if stopping:
                     return stop_code

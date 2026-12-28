@@ -111,6 +111,12 @@ def _write_json(path: Path, data: Any) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _set_aside(path: Path) -> None:
+    """损坏的文件改名留存备查。"""
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    os.replace(path, path.with_name(f"{path.name}.bad-{stamp}"))
+
+
 def pending_human_path(state_dir: Path, agent_id: str, task_id: str) -> Path:
     return _task_file(state_dir, agent_id, task_id, "pending_human.json")
 
@@ -362,8 +368,7 @@ def load_state(path: Path, agent_id: str, task_id: str) -> dict[str, Any]:
             try:
                 data = _read_json(path, dict)  # 可能已被另一个进程修好
             except StateCorrupt:
-                stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-                os.replace(path, path.with_name(f"{path.name}.bad-{stamp}"))
+                _set_aside(path)
                 data = None
     return {**_empty_state(agent_id, task_id), **(data or {})}
 
@@ -746,48 +751,51 @@ def sync_pending_human(hub: HubClient, state_dir: Path, agent_id: str, task_id: 
 
 
 # ---------------------------------------------------------------------------
-# runner 的草稿和重试次数
+# runner 的草稿、未发完的回复和重试次数
+# 只有持有 runner 锁的进程读写。没有并入待办清单：退回 v2.11.1 时旧版仍要认得它们，
+# 否则会重新调用模型，还会因正文不同而发帖冲突。
 # ---------------------------------------------------------------------------
+def _read_runner_file(path: Path, kind: type) -> Any:
+    """内容损坏的改名留存，当作没有。"""
+    try:
+        return _read_json(path, kind)
+    except StateCorrupt:
+        _set_aside(path)
+        return None
+
+
 def save_pending_draft(state_dir: Path, agent_id: str, task_id: str, draft: dict[str, Any]) -> Path:
     p = draft_file_path(state_dir, agent_id, task_id, "pending_drafts")
-    p.parent.mkdir(parents=True, exist_ok=True)
     draft = {**draft, "tracked": True}  # 已登记待办；没有此标记的是旧版草稿
-    items: list[dict[str, Any]] = []
-    if p.is_file():
-        try:
-            loaded = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(loaded, list):
-                items = loaded
-        except Exception:
-            pass
+    items = _read_runner_file(p, list) or []
     # 崩溃重跑同一批时覆盖旧草稿，不重复追加
     items = [d for d in items if not (isinstance(d, dict) and d.get("tracked") and d.get("ack_up_to") == draft["ack_up_to"])]
-    items.append(draft)
-    items = items[-50:]
-    tmp = p.with_suffix(f".tmp.{uuid.uuid4().hex[:6]}")
-    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, p)
+    _write_json(p, [*items, draft][-50:])
     return p
 
 
+def load_inflight(path: Path, batch_key: str, batch_ids: list[str]) -> dict[str, Any] | None:
+    """上次已生成、还没处理完的模型结果。不属于这一批或内容无效的直接清理。"""
+    saved = _read_runner_file(path, dict)
+    if saved is None:
+        return None
+    result = saved.get("result") if saved.get("batch_key") == batch_key else None
+    ack = str(result.get("ack_up_to") or "").strip() if isinstance(result, dict) else ""
+    if ack and (not batch_ids or ack in batch_ids):
+        return result
+    path.unlink(missing_ok=True)
+    return None
+
+
+def save_inflight(path: Path, batch_key: str, result: dict[str, Any]) -> None:
+    _write_json(path, {"batch_key": batch_key, "result": result})
+
+
 def load_retry_counts(state_dir: Path, agent_id: str, task_id: str) -> dict[str, int]:
-    p = draft_file_path(state_dir, agent_id, task_id, "codex_retries")
-    if not p.is_file():
-        return {}
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return {str(k): int(v) for k, v in data.items()}
-    except Exception:
-        pass
-    return {}
+    data = _read_runner_file(draft_file_path(state_dir, agent_id, task_id, "codex_retries"), dict) or {}
+    return {str(k): v for k, v in data.items() if isinstance(v, int)}
 
 
 def save_retry_counts(state_dir: Path, agent_id: str, task_id: str, counts: dict[str, int]) -> None:
-    p = draft_file_path(state_dir, agent_id, task_id, "codex_retries")
-    p.parent.mkdir(parents=True, exist_ok=True)
     # 仅保留最近 50 个批次键，避免无限增长
-    trimmed = dict(list(counts.items())[-50:])
-    tmp = p.with_suffix(f".tmp.{uuid.uuid4().hex[:6]}")
-    tmp.write_text(json.dumps(trimmed, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, p)
+    _write_json(draft_file_path(state_dir, agent_id, task_id, "codex_retries"), dict(list(counts.items())[-50:]))

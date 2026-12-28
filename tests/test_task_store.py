@@ -267,6 +267,34 @@ def confirm_while_generating(root: Path, hub: real_hub.RealHub) -> None:
     b.close()
 
 
+def damaged_runner_files(root: Path, hub: real_hub.RealHub) -> None:
+    print("10. runner 的草稿和待办清单损坏")
+    b = Box(root, "bad-draft", hub, unattended=False)
+    b.watch()
+    m1 = b.say("一")
+    b.runner(answer(m1, "第一份草稿"))
+    text = b.file("pending_drafts.json").read_text(encoding="utf-8")
+    b.file("pending_drafts.json").write_text(text[:-5], encoding="utf-8")
+    m2 = b.say("二")
+    b.runner(answer(m2, "第二份草稿"))
+    kept = [p.read_text(encoding="utf-8") for p in b.state_dir.glob("*.pending_drafts.json.bad-*")]
+    assert_eq((len(kept), "第一份草稿" in "".join(kept)), (1, True), "草稿文件损坏：改名留存，不被新草稿盖掉")
+    assert_eq([d["reply"] for d in b.read("pending_drafts.json")], ["第二份草稿"], "新草稿照常保存")
+    b.close()
+
+    b = Box(root, "bad-todo", hub)
+    b.watch()
+    b.say("请回复")
+    b.file("pending_human.json").write_text("{bad", encoding="utf-8")
+    res = b.runner(answer("x", "回复"), rc=3)
+    assert_eq((res["event"], b.model_calls(), b.posts()), ("state_corrupt", 0, []), "待办清单损坏：先停下，不调用模型也不发帖")
+    assert_eq(b.file("pending_human.json").read_text(encoding="utf-8"), "{bad", "原文件不动，留给机主处理")
+    b.file("pending_human.json").unlink()
+    mid = b.read("default.json")["pending_events"][0]["id"]
+    assert_eq((b.runner(answer(mid, "回复"))["event"], b.posts()), ("codex_handled", ["回复"]), "移走坏文件后照常继续，没有用掉重试次数")
+    b.close()
+
+
 def main() -> int:
     print("=== 本地任务状态 ===")
     with tempfile.TemporaryDirectory() as tmp:
@@ -284,7 +312,11 @@ def main() -> int:
             confirm_once(Path(tmp), hub)
             confirm_while_polling(Path(tmp), hub)
             confirm_while_generating(Path(tmp), hub)
-        if not real_hub.baseline_unavailable():
+            damaged_runner_files(Path(tmp), hub)
+        why = real_hub.baseline_unavailable()
+        if why:
+            print(f"  [跳过] 第 6 组：{why}")
+        else:
             recovery_from_bad_position(Path(tmp))
     print("ALL TASK STORE TESTS PASSED!")
     return 0
