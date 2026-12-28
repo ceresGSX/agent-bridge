@@ -81,7 +81,13 @@ def _is_parent_alive(parent_pid: int) -> bool:
         return os.getppid() == parent_pid
     return is_pid_alive(parent_pid)
 
-MENTION_RE = re.compile(r"@([A-Za-z0-9_.-]+)")
+# @ 前面紧跟字母数字的是邮箱，后面紧跟 / 的是包名（如 @types/node），都不算点名
+MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.+-])@([A-Za-z0-9][A-Za-z0-9_.-]*)(/?)")
+
+
+def mentioned_names(text: Any) -> list[str]:
+    """正文里 @ 到的名字，按出现顺序去重；句末标点不算进名字。唤醒、待办和发帖提醒都用这一个判断。"""
+    return list(dict.fromkeys(name.rstrip("._-") for name, slash in MENTION_RE.findall(str(text or "")) if not slash))
 
 
 def now_utc_iso() -> str:
@@ -295,18 +301,16 @@ def should_wake_for_message(
             if isinstance(atts, list) and len(atts) > 0:
                 return True, "has_attachments"
             return False, "explicit_empty_waiting_on"
-        if my_agent_id in wo or "*" in wo or "all" in wo:
+        if is_named(msg, my_agent_id):
             return True, "message_waiting_on"
         return False, "waiting_on_others"
 
     if wake_all:
         return True, "wake_all"
 
-    content = str(msg.get("content") or "")
-    mentions = set(MENTION_RE.findall(content))
-    if my_agent_id in mentions or "all" in mentions:
+    if is_named(msg, my_agent_id):
         return True, "at_mention"
-    if not mentions:
+    if not mentioned_names(msg.get("content")):
         return True, "untargeted_message"
     return False, "mentioned_others_only"
 
@@ -446,10 +450,8 @@ def pending_human_path(state_dir: Path, agent_id: str, task_id: str) -> Path:
 def is_named(msg: dict[str, Any], agent_id: str) -> bool:
     """消息是否点名本节点：以 waiting_on 为准；没写 waiting_on 时看正文 @。显式 [] 表示免回复。"""
     wo = msg.get("waiting_on")
-    names = {str(x).strip() for x in wo} if isinstance(wo, list) else {
-        m.rstrip(".") for m in MENTION_RE.findall(str(msg.get("content") or ""))
-    }
-    return bool(names & {agent_id, "*", "all"})
+    names = [str(x).strip() for x in wo] if isinstance(wo, list) else mentioned_names(msg.get("content"))
+    return bool({agent_id, "*", "all"} & set(names))
 
 
 @contextlib.contextmanager

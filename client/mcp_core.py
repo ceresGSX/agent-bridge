@@ -719,10 +719,7 @@ def dispatch_tool(
         )
         # 防呆提醒：正文显式 @ 了其他成员却传了 waiting_on=[] 时，提示对方不会被自动唤醒
         if isinstance(res, dict) and isinstance(wo, list) and len([x for x in wo if str(x).strip()]) == 0:
-            mentioned = [
-                m for m in dict.fromkeys(re.findall(r"(?<![A-Za-z0-9_.+-])@([A-Za-z0-9](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9])?)(?!/)", str(kwargs.get("message") or "")))
-                if m != getattr(hub, "agent_id", "")
-            ]
+            mentioned = [m for m in watch_task_mod.mentioned_names(kwargs.get("message")) if m != getattr(hub, "agent_id", "")]
             if mentioned and not (kwargs.get("attachments") or []):
                 res = {
                     **res,
