@@ -405,6 +405,51 @@ def _upgrade_notice(client_dir: Path) -> dict[str, Any] | None:
         return None
 
 
+def _pending_human_view(state_dir: Path, agent_id: str, task_id: str, watch_task_mod: Any) -> dict[str, Any] | None:
+    """给交互会话看的待办清单；没有待办返回 None。"""
+    try:
+        watch_task_mod.import_legacy_drafts(state_dir, agent_id, task_id)
+        items = watch_task_mod.load_pending_human(state_dir, agent_id, task_id)["items"]
+    except Exception as exc:
+        return {"count": -1, "error": f"待办清单读取失败，请人工检查：{exc}"}
+    if not items:
+        return None
+    return {
+        "count": len(items),
+        "items": items[-20:],
+        "notice": (
+            f"有 {len(items)} 条点名本节点的消息只标了已读、没有真正回复。请先告诉机主并逐条处理；处理完（包括确认无需回复）后，"
+            "在 reply_task 或 set_my_task_state 里显式传 last_acked_message_id=<已处理到的消息 ID>，才会清除该条及更早的待办。"
+        ),
+    }
+
+
+def _settle_pending_human(
+    res: Any, hub: Any, client_dir: Path, watch_task_mod: Any, task_id: str, ack_id: str, state_changed: bool
+) -> Any:
+    """发帖或改状态成功之后：按显式 ACK 清除待办，并在返回值里提醒剩余。这里出错不影响已经成功的操作。"""
+    state_dir = client_dir / ".watch_state"
+    if not isinstance(res, dict) or res.get("conflict"):
+        return res
+    try:
+        if not watch_task_mod.pending_human_path(state_dir, hub.agent_id, task_id).is_file():
+            return res
+        if ack_id:
+            watch_task_mod.resolve_pending_human(hub, state_dir, hub.agent_id, task_id, ack_id)
+        if state_changed:
+            watch_task_mod.forget_pending_human_report(state_dir, hub.agent_id, task_id)
+        left = watch_task_mod.load_pending_human(state_dir, hub.agent_id, task_id)["items"]
+        if left:
+            ids = ", ".join(str(it.get("message_id")) for it in left[-10:])
+            res = {**res, "_pending_human": (
+                f"本任务还有 {len(left)} 条被点名未回复的待办（{ids}）。已处理的请显式传 last_acked_message_id 清除，仅发帖或设 idle 不会清除。"
+            )}
+        watch_task_mod.sync_pending_human(hub, state_dir, hub.agent_id, task_id)
+    except Exception as exc:
+        res = {**res, "_pending_human_error": f"操作本身已成功，但待办清单未能同步：{exc}"}
+    return res
+
+
 def get_watch_plan(
     hub: Any,
     client_dir: Path,
@@ -540,6 +585,7 @@ def get_watch_plan(
         # 与 runner 发帖前的检查是同一个函数
         "unattended_direct_reply": auth["unattended_reply"],
         "member_states": w.get("member_states", []),
+        "pending_human": _pending_human_view(state_dir, hub.agent_id, task_id, watch_task_mod),
         "upgrade_notice": _upgrade_notice(client_dir),
         "mandatory_rules": [
             "禁止自定轮询秒数，严格跟随 Hub poll_after_sec（本地硬边界 [10s, 600s]）",
@@ -572,12 +618,16 @@ def dispatch_tool(
             hub_api_mod=hub_api_mod,
         )
     if tool_name == "set_my_task_state":
-        return hub.set_my_task_state(
+        res = hub.set_my_task_state(
             task_id=kwargs["task_id"],
             work_state=kwargs.get("work_state") or None,
             watch_state=kwargs.get("watch_state") or None,
             note=kwargs["note"] if kwargs.get("note", "") != "" else None,
             last_acked_message_id=kwargs.get("last_acked_message_id") or None,
+        )
+        return _settle_pending_human(
+            res, hub, client_dir, watch_task_mod, kwargs["task_id"],
+            kwargs.get("last_acked_message_id") or "", bool(kwargs.get("work_state")),
         )
     if tool_name == "list_agents":
         return hub.list_agents()
@@ -678,7 +728,10 @@ def dispatch_tool(
                         "对方 watcher 不会自动唤醒；若含 Bug/建议/需对方跟进的内容，请将对方填入 waiting_on。"
                     ),
                 }
-        return res
+        return _settle_pending_human(
+            res, hub, client_dir, watch_task_mod, kwargs["task_id"],
+            kwargs.get("last_acked_message_id") or "", bool(kwargs.get("work_state")),
+        )
     if tool_name == "upload_file":
         return hub.upload_file(
             local_path=kwargs["local_path"],

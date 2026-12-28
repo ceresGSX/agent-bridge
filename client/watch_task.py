@@ -19,6 +19,7 @@ Agent Bridge Zero-Token Local Watcher (v2.7.0)
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import datetime
 import json
@@ -422,6 +423,229 @@ def ack_state(
         "acked_after_id": state["acked_after_id"],
         "remaining_pending": len(state.get("pending_events") or []),
     }
+
+
+# ---------------------------------------------------------------------------
+# 待人工处理清单（v2.11.1）
+# 游标 ACK 只表示“已读”；被点名却没有真正回复的消息另记在 <task>.pending_human.json，
+# 由 codex_watch_runner 写入，由交互会话显式确认后清除。runner 与 MCP 是两个进程，读改写必须持锁。
+# ---------------------------------------------------------------------------
+LEGACY_DRAFT = "legacy_draft"
+
+
+def _task_file(state_dir: Path, agent_id: str, task_id: str, suffix: str) -> Path:
+    safe_agent = re.sub(r"[^A-Za-z0-9_.-]", "_", agent_id)
+    safe_task = re.sub(r"[^A-Za-z0-9_.-]", "_", task_id)
+    return state_dir / safe_agent / f"{safe_task}.{suffix}"
+
+
+def pending_human_path(state_dir: Path, agent_id: str, task_id: str) -> Path:
+    return _task_file(state_dir, agent_id, task_id, "pending_human.json")
+
+
+def is_named(msg: dict[str, Any], agent_id: str) -> bool:
+    """消息是否点名本节点：以 waiting_on 为准；没写 waiting_on 时看正文 @。显式 [] 表示免回复。"""
+    wo = msg.get("waiting_on")
+    names = {str(x).strip() for x in wo} if isinstance(wo, list) else {
+        m.rstrip(".") for m in MENTION_RE.findall(str(msg.get("content") or ""))
+    }
+    return bool(names & {agent_id, "*", "all"})
+
+
+@contextlib.contextmanager
+def _pending_human_lock(state_dir: Path, agent_id: str, task_id: str, timeout: float = 5.0):
+    lp = _task_file(state_dir, agent_id, task_id, "pending_human.lock")
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.close(os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            break
+        except (FileExistsError, PermissionError):  # Windows 上正在删除的文件会报 PermissionError
+            try:
+                if time.time() - lp.stat().st_mtime > 30:  # 持锁只有毫秒级，超过 30 秒必是崩溃残留
+                    lp.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"无法取得待办清单锁：{lp}")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        lp.unlink(missing_ok=True)
+
+
+def load_pending_human(state_dir: Path, agent_id: str, task_id: str) -> dict[str, Any]:
+    """读取待办清单。文件损坏时抛错，不当作“没有待办”。"""
+    p = pending_human_path(state_dir, agent_id, task_id)
+    data: dict[str, Any] = {}
+    if p.is_file():
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            raise ValueError(f"待办清单格式错误：{p}")
+    data.setdefault("items", [])
+    data.setdefault("resolved", [])  # 人工已确认过的消息，防止崩溃重放时又加回来
+    data.setdefault("hub", {})  # 上次向 Hub 上报的内容，用于补报和恢复
+    return data
+
+
+def _save_pending_human(state_dir: Path, agent_id: str, task_id: str, data: dict[str, Any]) -> None:
+    p = pending_human_path(state_dir, agent_id, task_id)
+    data["resolved"] = data["resolved"][-200:]
+    tmp = p.with_suffix(f".tmp.{uuid.uuid4().hex[:6]}")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def add_pending_human(
+    state_dir: Path, agent_id: str, task_id: str, msgs: list[dict[str, Any]], reason: str, detail: str = "", draft_path: str = ""
+) -> int:
+    """登记待办，按消息 ID 去重；人工已确认过的不再加回。返回当前待办条数。"""
+    with _pending_human_lock(state_dir, agent_id, task_id):
+        data = load_pending_human(state_dir, agent_id, task_id)
+        known = {it.get("message_id"): it for it in data["items"]}
+        for m in msgs:
+            mid = str(m.get("id") or "")
+            if not mid or mid in data["resolved"]:
+                continue
+            item = {
+                "message_id": mid,
+                "sender": str(m.get("sender") or ""),
+                "created_at": str(m.get("created_at") or ""),
+                "reason": reason,
+                "detail": detail[:300],
+                "draft_path": draft_path,
+                "recorded_at": now_utc_iso(),
+            }
+            if mid in known:
+                known[mid].update(item)
+            else:
+                data["items"].append(item)
+        _save_pending_human(state_dir, agent_id, task_id, data)
+        return len(data["items"])
+
+
+def drop_answered_pending_human(state_dir: Path, agent_id: str, task_id: str, msg_ids: list[str]) -> None:
+    """runner 自己已对这些消息发帖成功（例如上次重试耗尽、这次成功），撤掉对应待办。"""
+    if not pending_human_path(state_dir, agent_id, task_id).is_file():
+        return
+    with _pending_human_lock(state_dir, agent_id, task_id):
+        data = load_pending_human(state_dir, agent_id, task_id)
+        keep = [it for it in data["items"] if it.get("message_id") not in msg_ids]
+        if len(keep) != len(data["items"]):
+            data["items"] = keep
+            _save_pending_human(state_dir, agent_id, task_id, data)
+
+
+def import_legacy_drafts(state_dir: Path, agent_id: str, task_id: str) -> None:
+    """v2.11.0 及以前的草稿没有登记待办：只导入一次，提示机主确认。"""
+    drafts_path = _task_file(state_dir, agent_id, task_id, "pending_drafts.json")
+    if not drafts_path.is_file() or load_pending_human(state_dir, agent_id, task_id).get("legacy_imported"):
+        return
+    try:
+        drafts = json.loads(drafts_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    with _pending_human_lock(state_dir, agent_id, task_id):
+        data = load_pending_human(state_dir, agent_id, task_id)
+        if data.get("legacy_imported"):
+            return
+        seen = {it.get("message_id") for it in data["items"]} | set(data["resolved"])
+        old: list[dict[str, Any]] = []
+        for d in drafts if isinstance(drafts, list) else []:
+            mid = str(d.get("ack_up_to") or "") if isinstance(d, dict) and not d.get("tracked") else ""
+            if mid and mid not in seen:
+                seen.add(mid)
+                old.append({"message_id": mid, "sender": "", "created_at": "", "reason": LEGACY_DRAFT, "detail": "",
+                            "draft_path": str(drafts_path), "recorded_at": str(d.get("created_at") or "")})
+        data["items"] = old + data["items"]
+        data["legacy_imported"] = True
+        _save_pending_human(state_dir, agent_id, task_id, data)
+
+
+def resolve_pending_human(hub: HubClient, state_dir: Path, agent_id: str, task_id: str, ack_id: str) -> int:
+    """
+    人工显式确认到 ack_id：清除该条及更早的待办，返回剩余条数。
+    先后顺序以 Hub 为准；查不到 ack_id 或无法判断先后的一律保留，宁可多提醒。
+    """
+    items = load_pending_human(state_dir, agent_id, task_id)["items"]
+    done = {ack_id} & {str(it.get("message_id")) for it in items}
+    for base in [str(it.get("message_id")) for it in items]:
+        if len(items) == len(done):
+            break
+        try:
+            later, _ = fetch_all_since_cursor(hub, task_id, base)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                continue  # 这条消息本身查不到，换下一条作起点
+            raise
+        order = [base] + [str(m.get("id") or "") for m in later]
+        if ack_id in order:
+            done |= set(order[: order.index(ack_id) + 1])
+        break  # 清单按时间排列：ack_id 不在最早一条之后，就不会在更晚的之后
+    with _pending_human_lock(state_dir, agent_id, task_id):
+        data = load_pending_human(state_dir, agent_id, task_id)
+        cleared = [it["message_id"] for it in data["items"] if it.get("message_id") in done]
+        if cleared:
+            data["items"] = [it for it in data["items"] if it.get("message_id") not in done]
+            data["resolved"].extend(cleared)
+            _save_pending_human(state_dir, agent_id, task_id, data)
+        return len(data["items"])
+
+
+def forget_pending_human_report(state_dir: Path, agent_id: str, task_id: str) -> None:
+    """本机刚手动改过 work_state：下次 sync 时重新核对 Hub 上的状态。"""
+    with _pending_human_lock(state_dir, agent_id, task_id):
+        data = load_pending_human(state_dir, agent_id, task_id)
+        if data["hub"].get("key"):
+            data["hub"]["key"] = ""
+            _save_pending_human(state_dir, agent_id, task_id, data)
+
+
+def sync_pending_human(hub: HubClient, state_dir: Path, agent_id: str, task_id: str) -> None:
+    """
+    让 Hub 上的 work_state 与本地待办一致：有待办则 waiting_human，清空后恢复。可反复调用；失败抛错，由下一轮补报。
+    - 公开备注只用固定文案，不带草稿、原因或消息内容；旧版遗留草稿只在本机提示，不上报；
+    - 不覆盖人工设的 working / paused / waiting_human；只恢复本函数自己设的状态和备注。
+    """
+    if not pending_human_path(state_dir, agent_id, task_id).is_file():
+        return
+    data = load_pending_human(state_dir, agent_id, task_id)
+    items = [it for it in data["items"] if it.get("reason") != LEGACY_DRAFT]
+    rep = data["hub"]
+    key = f"{len(items)}:{items[-1].get('message_id')}" if items else ""
+    if rep.get("key", "") == key and (items or not rep.get("note")):
+        return
+
+    members = hub.watch_task(task_id, include_members=True).get("member_states") or []
+    me = next((m for m in members if m.get("agent_id") == agent_id), {})
+    state, note = str(me.get("work_state") or "idle"), str(me.get("note") or "")
+    ours = bool(rep.get("note")) and state == "waiting_human" and (
+        note == rep["note"] or bool(rep.get("at")) and rep["at"] == me.get("work_updated_at")
+    )
+    if items:
+        if state == "paused" or (state == "working" and me.get("effective_work_state") != "stale"):
+            return  # 人工正在处理，不覆盖；没有记下 key，之后每轮都会再核对
+        if state == "waiting_human" and not ours:
+            new = {"key": key}  # 人工已标成待人工处理，保留其备注
+        else:
+            text = f"被点名未自动回复，待人工处理 {len(items)} 条"
+            res = hub.set_my_task_state(task_id, work_state="waiting_human", note=text)
+            at = str(((res or {}).get("member_state") or {}).get("work_updated_at") or "")
+            new = {"key": key, "note": text, "at": at,
+                   "prev_note": str(rep.get("prev_note") or "") if note == rep.get("note") else note}
+    else:
+        if ours:
+            hub.set_my_task_state(
+                task_id, work_state="idle", note=str(rep.get("prev_note") or "") if note == rep["note"] else None
+            )
+        new = {}
+    with _pending_human_lock(state_dir, agent_id, task_id):
+        data = load_pending_human(state_dir, agent_id, task_id)
+        data["hub"] = new
+        _save_pending_human(state_dir, agent_id, task_id, data)
 
 
 def _evaluate_watch_item(

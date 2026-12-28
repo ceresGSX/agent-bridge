@@ -1,7 +1,7 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["should_reply", "reply", "waiting_on", "ack_up_to"],
+  "required": ["should_reply", "reply", "waiting_on", "ack_up_to", "needs_human", "blocked_reason"],
   "properties": {
     "should_reply": {
       "type": "boolean",
@@ -18,7 +18,15 @@
     },
     "ack_up_to": {
       "type": "string",
-      "description": "Exact message ID processed up to (usually suggested_ack_id from wake payload)."
+      "description": "Exact message ID processed up to (usually the last message in the wake batch)."
+    },
+    "needs_human": {
+      "type": "boolean",
+      "description": "True if you could not fully handle a message (e.g. it needs attachments, local files, code execution or an owner decision) and a human or interactive session must follow up."
+    },
+    "blocked_reason": {
+      "type": "string",
+      "description": "Short local-only note on why human follow-up is needed (empty string if needs_human is false)."
     }
   }
 }
