@@ -36,8 +36,8 @@ CLIENT_DIR = Path(__file__).resolve().parent
 if str(CLIENT_DIR) not in sys.path:
     sys.path.insert(0, str(CLIENT_DIR))
 
+import auth_policy  # noqa: E402
 import hub_api  # noqa: E402
-import mcp_core  # noqa: E402
 import runtime_versions  # noqa: E402
 import task_store  # noqa: E402
 
@@ -582,9 +582,9 @@ def main() -> int:
                 result = task_store.load_inflight(inflight_path, batch_key, batch_ids)
                 if result is None:
                     # 无人值守始终按 L1 运行；能否自动发帖与 get_watch_plan 用同一个判断
-                    tier, eff_dir, eff_until, _, _ = mcp_core._resolve_local_auth(cfg, args.task_id, "L1", "", "")
-                    direct_reply = mcp_core.unattended_reply_allowed(cfg, args.task_id)
-                    auth_prompt = mcp_core._render_auth_template(
+                    tier, eff_dir, eff_until, _, _ = auth_policy.resolve_legacy_auth(cfg, args.task_id, "L1", "", "")
+                    direct_reply = auth_policy.unattended_reply_allowed(cfg, args.task_id)
+                    auth_prompt = auth_policy.render_legacy_prompt(
                         args.task_id, tier, eff_dir, eff_until, direct_reply=direct_reply
                     )
                     prompt = _build_codex_prompt(args.task_id, hub.agent_id, auth_prompt, wake_payload)
@@ -628,7 +628,7 @@ def main() -> int:
 
                 # 发帖前重新读取 config.json，硬校验 auth.direct_reply（防止生成期间机主撤销权限）
                 fresh_cfg = hub_api.load_config(cfg_path)
-                fresh_direct_reply = mcp_core.unattended_reply_allowed(fresh_cfg, args.task_id)
+                fresh_direct_reply = auth_policy.unattended_reply_allowed(fresh_cfg, args.task_id)
 
                 posted_msg = None
                 conflicted = False

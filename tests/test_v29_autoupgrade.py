@@ -222,7 +222,7 @@ def group_policy() -> None:
         assert_eq((n.active, n.leftovers()), (n.v0, []), "中断后 ACTIVE 不变且无残留文件")
         wait = (au.parse_iso(n.state["next_check_at"]) - au.utc_now()).total_seconds()
         assert_true(600 < wait < 1200, "下载失败后约 15 分钟重试")
-        syntax = Release(key, 4, patch=[("mcp_core.py", "import datetime", "import nonexistent_xyz")])
+        syntax = Release(key, 4, patch=[("mcp_core.py", "import json", "import nonexistent_xyz")])
         assert_eq(n.update(syntax)["code"], "self_check_failed", "自检失败不激活")
         wrong = Release(key, 5, version="v2.11.2", patch=[("hub_api.py", '"v2.11.2"', '"v2.11.7"')])
         assert_eq(n.update(wrong)["code"], "version_mismatch", "清单与代码版本不一致")

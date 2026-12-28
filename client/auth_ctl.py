@@ -27,7 +27,7 @@ CLIENT_DIR = Path(__file__).resolve().parent
 if str(CLIENT_DIR) not in sys.path:
     sys.path.insert(0, str(CLIENT_DIR))
 
-import mcp_core  # noqa: E402
+import auth_policy  # noqa: E402
 
 _TTL_PART = re.compile(r"(\d+)\s*([smhdw])", re.IGNORECASE)
 _TTL_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
@@ -130,12 +130,12 @@ def save_config_atomic(
 
 def _resolve_max(config: dict[str, Any], task_id: str) -> dict[str, Any]:
     """旧配置不带参数时只显示 L1；这里取它实际允许的最高档，变更前后才能如实比较。"""
-    res = mcp_core.resolve_auth(config, task_id)
-    return mcp_core.resolve_auth(config, task_id, "L3") if res["scheme"] == "legacy" else res
+    res = auth_policy.resolve_auth(config, task_id)
+    return auth_policy.resolve_auth(config, task_id, "L3") if res["scheme"] == "legacy" else res
 
 
 def snapshot_auth_view(config: dict[str, Any], task_id: str = "") -> dict[str, Any]:
-    """用 mcp_core.resolve_auth 提取不含任何密钥的生效权限视图。"""
+    """用 auth_policy.resolve_auth 提取不含任何密钥的生效权限视图。"""
     res = _resolve_max(config, task_id)
     return {
         "task_id": task_id or "(global)",
@@ -231,7 +231,7 @@ def format_changes(old: dict[str, Any], new: dict[str, Any], task_id: str = "") 
 def _validate_dirs_arg(raw_dirs: list[str]) -> list[str]:
     cleaned: list[str] = []
     for d in raw_dirs:
-        norm, err = mcp_core._check_allowed_dir(d)
+        norm, err = auth_policy.check_allowed_dir(d)
         if err:
             raise ValueError(f"目录无效 {d!r}: {err}")
         if norm not in cleaned:
@@ -243,7 +243,7 @@ def _validate_services_arg(raw_services: list[str]) -> list[str]:
     cleaned: list[str] = []
     for s in raw_services:
         item = (s or "").strip()
-        if not item or "*" in item:
+        if not auth_policy.is_valid_service_name(item):
             raise ValueError(f"服务名无效 {s!r}（不能为空且不支持通配符 *）")
         if item not in cleaned:
             cleaned.append(item)
@@ -254,7 +254,7 @@ def _validate_repos_arg(raw_repos: list[str]) -> list[str]:
     cleaned: list[str] = []
     for r in raw_repos:
         item = (r or "").strip()
-        if not mcp_core._REPO_NAME.fullmatch(item):
+        if not auth_policy.is_valid_repo_name(item):
             raise ValueError(f"仓库名无效 {r!r}（须为 owner/repo 格式，不支持通配符）")
         if item not in cleaned:
             cleaned.append(item)
@@ -273,7 +273,7 @@ def build_granted_config(
     unattended_reply: bool | None = None,
     direct_reply: bool | None = None,
 ) -> dict[str, Any]:
-    if mode not in mcp_core.AUTH_MODES:
+    if mode not in auth_policy.AUTH_MODES:
         raise ValueError(f"不支持的档位: {mode!r}（可选：readonly / work / trusted）")
 
     norm_dirs = _validate_dirs_arg(dirs or [])
@@ -308,7 +308,7 @@ def build_granted_config(
         target.pop("allowed_dir", None)
     elif mode != "readonly":
         # 未新传 --dir 时，检查当前目标或全局是否已有有效目录
-        eff_dirs, _ = mcp_core._resolve_dirs(auth, target if task_id else {})
+        eff_dirs, _ = auth_policy.resolve_dirs(auth, target if task_id else {})
         if not eff_dirs:
             raise ValueError(f"授予 {mode} 档需要至少一个有效的 --dir 绝对路径")
 
@@ -333,7 +333,7 @@ def build_granted_config(
     # 没有传 --direct-reply / --no-direct-reply 时保留原值：机主明确关掉的开关不能顺带打开
 
     # 最终用 resolve_auth 自检，确保没有意外降级或报错
-    check = mcp_core.resolve_auth(new_cfg, task_id)
+    check = auth_policy.resolve_auth(new_cfg, task_id)
     if check["level"] != mode:
         raise ValueError(f"配置校验未通过：期望 {mode}，实际解析为 {check['level']}（{check['notice']}）")
     return new_cfg
@@ -342,7 +342,7 @@ def build_granted_config(
 def _tightened(config: dict[str, Any], task_id: str) -> dict[str, Any]:
     """按当前实际权限收紧。原本是旧规则（L1–L3）或写错的，收到 L1；不能改成 readonly，否则反而多出读目录的权限。"""
     off = {"direct_reply": False, "unattended_reply": False}
-    before = mcp_core.resolve_auth(config, task_id)
+    before = auth_policy.resolve_auth(config, task_id)
     if before["scheme"] != "mode":
         return {"max_tier": "L1", **off}
     # 写明目录：不写会继承全局目录，可能比该任务原来的更宽
@@ -394,7 +394,7 @@ def _migrate_legacy(config: dict[str, Any], task_id: str) -> dict[str, Any]:
     view = snapshot_auth_view(config, task_id)
     dirs = []
     if view["level"] != "L1" and view["allowed_dirs"]:
-        norm, err = mcp_core._check_allowed_dir(view["allowed_dirs"][0])
+        norm, err = auth_policy.check_allowed_dir(view["allowed_dirs"][0])
         dirs = [] if err else [norm]
     out: dict[str, Any] = {
         "mode": "work" if view["level"] == "L3" and dirs else "readonly",
@@ -402,7 +402,7 @@ def _migrate_legacy(config: dict[str, Any], task_id: str) -> dict[str, Any]:
         "direct_reply": view["direct_reply"],
         "unattended_reply": view["unattended_reply"],
     }
-    if view["valid_until"] and not mcp_core._is_iso_expired(view["valid_until"]):
+    if view["valid_until"] and not auth_policy.is_iso_expired(view["valid_until"]):
         out["valid_until"] = view["valid_until"]
     return out
 
@@ -412,11 +412,11 @@ def build_migrated_config(config: dict[str, Any]) -> dict[str, Any]:
     new_cfg = copy.deepcopy(config)
     auth = config.get("auth") if isinstance(config.get("auth"), dict) else {}
     tasks = auth.get("tasks") if isinstance(auth.get("tasks"), dict) else {}
-    global_legacy = mcp_core.resolve_auth(config, "")["scheme"] == "legacy"
+    global_legacy = auth_policy.resolve_auth(config, "")["scheme"] == "legacy"
 
     new_tasks: dict[str, Any] = {}
     for tid, raw in tasks.items():
-        scheme = mcp_core.resolve_auth(config, tid)["scheme"]
+        scheme = auth_policy.resolve_auth(config, tid)["scheme"]
         if scheme == "legacy":
             new_tasks[tid] = _migrate_legacy(config, tid)
         elif scheme == "mode" and global_legacy:
@@ -534,7 +534,7 @@ def cmd_grant(args: argparse.Namespace, config_path: Path) -> int:
 
     if args.mode == "trusted":
         print("\n[trusted 档位依然保留的 5 条不可逆硬红线]")
-        for idx, rule in enumerate(mcp_core.TRUSTED_RED_LINES, 1):
+        for idx, rule in enumerate(auth_policy.TRUSTED_RED_LINES, 1):
             print(f"  {idx}. {rule}")
 
     if not args.yes:

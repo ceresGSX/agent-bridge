@@ -162,17 +162,10 @@ def _start_mock_hub(state: _MockHubState) -> tuple[socketserver.TCPServer, int]:
 def _copy_client_to_tmp(dst: Path, hub_url: str) -> Path:
     dst.mkdir(parents=True, exist_ok=True)
     for name in (
-        "runtime_versions.py",
-        "hub_api.py",
-        "task_store.py",
-        "watch_task.py",
+        *runtime_versions.CORE_MODULES,
         "watch_launcher.py",
-        "mcp_core.py",
         "mcp_server.py",
-        "mcp_shell.py",
         "activate.py",
-        "codex_watch_runner.py",
-        "codex_watch_schema.json",
     ):
         shutil.copy2(CLIENT_DIR / name, dst / name)
     cfg = {

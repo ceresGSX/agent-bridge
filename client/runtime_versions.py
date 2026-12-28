@@ -21,6 +21,7 @@ ACTIVE_FILENAME = "ACTIVE"
 VERSIONS_DIRNAME = "versions"
 CORE_MODULES = (
     "runtime_versions.py",
+    "auth_policy.py",
     "hub_api.py",
     "task_store.py",
     "watch_task.py",
