@@ -175,10 +175,19 @@ class BridgeReadOnlyProxy:
         return data
 
     def get_agents(self) -> dict[str, Any]:
-        aid = self._primary_agent()
-        r = self._http.get("/api/agents", headers=self._headers(aid))
-        r.raise_for_status()
-        return r.json()
+        last_exc: Exception | None = None
+        for aid in self._ordered_agents("all"):
+            try:
+                r = self._http.get("/api/agents", headers=self._headers(aid))
+                if r.status_code == 200:
+                    return r.json()
+                r.raise_for_status()
+            except Exception as exc:
+                last_exc = exc
+                continue
+        if last_exc is not None:
+            raise last_exc
+        raise ValueError("未加载任何有效 Agent 配置")
 
     def get_tasks(self, view: str = "all") -> dict[str, Any]:
         merged: dict[str, dict[str, Any]] = {}

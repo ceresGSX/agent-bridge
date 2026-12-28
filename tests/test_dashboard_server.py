@@ -148,9 +148,40 @@ def test_dashboard_server() -> None:
             mock_http.close()
 
 
+def test_get_agents_fallback() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        cdir = Path(tmp) / "client"
+        cdir.mkdir()
+        (cdir / "config_a_revoked.json").write_text(
+            json.dumps({"hub_url": "https://mock.hub", "agent_id": "a-revoked", "api_token": "BAD_TOKEN"}),
+            encoding="utf-8",
+        )
+        (cdir / "config_b_valid.json").write_text(
+            json.dumps({"hub_url": "https://mock.hub", "agent_id": "b-valid", "api_token": "GOOD_TOKEN"}),
+            encoding="utf-8",
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/agents":
+                if request.headers.get("Authorization") == "Bearer GOOD_TOKEN":
+                    return httpx.Response(200, json={"agents": [{"id": "b-valid", "status": "active"}]})
+                return httpx.Response(403, json={"error": "Forbidden"})
+            return httpx.Response(404, json={"error": "Not Found"})
+
+        mock_http = httpx.Client(base_url="https://mock.hub", transport=httpx.MockTransport(handler))
+        proxy = dashboard_server.BridgeReadOnlyProxy(client_dir=cdir, options={}, http_client=mock_http)
+        try:
+            data = proxy.get_agents()
+            assert_eq(len(data["agents"]), 1, "首个视角 403 时 get_agents 自动回退到下一个有效视角")
+            assert_eq(data["agents"][0]["id"], "b-valid", "回退后返回正确节点列表")
+        finally:
+            mock_http.close()
+
+
 def main() -> int:
     print("=== Agent Bridge Dashboard Server Tests ===")
     test_dashboard_server()
+    test_get_agents_fallback()
     print("ALL DASHBOARD SERVER TESTS PASSED!")
     return 0
 
