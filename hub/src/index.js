@@ -14,7 +14,8 @@
  */
 
 const HUB_VERSION = "v2.12.0";
-const RECOMMENDED_CLIENT_VERSION = "v2.7.3";
+// 每次正式发布客户端后改成该版本并重新部署；低于客户端版本时，“提前检查更新”的提示不会触发
+const RECOMMENDED_CLIENT_VERSION = "v2.11.1";
 // 可选：已签名发布的代码 commit。只提示客户端提前检查，客户端仍以本机公钥验签为准。
 const RELEASE_COMMIT = "";
 const MIN_CLIENT_VERSION = "v2.2.0";
