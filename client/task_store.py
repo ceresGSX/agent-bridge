@@ -382,10 +382,11 @@ def save_state_atomic(path: Path, state: dict[str, Any]) -> None:
     _write_json(path, state)
 
 
-def recover_cursor(hub: HubClient, path: Path, state: dict[str, Any], latest_id: str) -> None:
+def recover_cursor(hub: HubClient, path: Path, state: dict[str, Any], latest_id: str, was_empty: bool = False) -> None:
     """
     本机没有游标（新任务、文件丢失或损坏）时选一个起点，写进 state：优先用 Hub 记录的确认位置，宁可重复，不可漏；
-    Hub 也没有记录才用最新一条。查询失败就抛错，由下一轮再试，绝不擅自选最新一条。
+    Hub 也没有记录才用最新一条。was_empty 表示之前监听时任务里还没有消息：现有消息全是新的，起点留空。
+    查询失败就抛错，由下一轮再试，绝不擅自选最新一条。
     """
     task_id = state["task_id"]
     members = hub.watch_task(task_id, include_members=True).get("member_states") or []
@@ -397,6 +398,8 @@ def recover_cursor(hub: HubClient, path: Path, state: dict[str, Any], latest_id:
             if exc.response.status_code != 404:
                 raise
             acked = ""  # 旧版 Hub 会接受不存在的 ID
+    if was_empty and not acked:
+        return
     start = acked or latest_id
     state["fetched_after_id"] = state["acked_after_id"] = start
     damaged = any(path.parent.glob(f"{path.name}.bad-*"))
@@ -422,14 +425,16 @@ def fetch_all_since_cursor(
     cursor = after_id
 
     if not cursor:
-        detail = hub.get_task(task_id, limit=page_limit, include_prompt=False)
-        msgs = detail.get("messages") or []
-        for m in msgs:
-            mid = m.get("id", "")
-            if mid and mid not in seen_ids:
-                seen_ids.add(mid)
-                all_msgs.append(m)
-        return all_msgs, str(detail.get("next_after_id") or "")
+        # 没有起点时 Hub 先给最新一页，要往前翻到头，否则会漏掉较早的
+        for _ in range(200):
+            older = {"before_id": all_msgs[0]["id"]} if all_msgs else {}
+            detail = hub.get_task(task_id, limit=page_limit, include_prompt=False, **older)
+            page = [m for m in detail.get("messages") or [] if m.get("id") and m["id"] not in seen_ids]
+            seen_ids.update(m["id"] for m in page)
+            all_msgs = page + all_msgs
+            if not page or not detail.get("has_more"):
+                return all_msgs, str(all_msgs[-1]["id"]) if all_msgs else ""
+        raise RuntimeError(f"任务 {task_id} 的未读消息过多，无法一次取全")
 
     for _ in range(30):
         detail = hub.get_task(task_id, after_id=cursor, limit=page_limit, include_prompt=False)

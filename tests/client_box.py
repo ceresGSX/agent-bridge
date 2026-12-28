@@ -58,13 +58,13 @@ def install(client: Path, src: Path) -> None:
 
 
 class Box:
-    def __init__(self, root: Path, name: str, hub: real_hub.RealHub, src: Path = CLIENT_DIR, unattended: bool = True) -> None:
+    def __init__(self, root: Path, name: str, hub: real_hub.RealHub, src: Path = CLIENT_DIR, unattended: bool = True, empty: bool = False) -> None:
         self.dir = root / name
         self.client = self.dir / "client"
         install(self.client, src)
         self.peer = hub_api.HubClient({"hub_url": hub.url, "api_token": "ta", "agent_id": "a"})
         self.task = self.peer.create_task(ME, name, "说明")["id"]
-        self.seed = self.say("seed", waiting_on=[])
+        self.seed = "" if empty else self.say("seed", waiting_on=[])
         self.cfg = self.client / "config.json"
         self.cfg.write_text(json.dumps({"hub_url": hub.url, "api_token": "tb", "agent_id": ME,
                                         "auth": {"tasks": {self.task: {"direct_reply": unattended}}}}), encoding="utf-8")

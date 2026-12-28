@@ -295,6 +295,26 @@ def damaged_runner_files(root: Path, hub: real_hub.RealHub) -> None:
     b.close()
 
 
+def empty_task(root: Path, hub: real_hub.RealHub) -> None:
+    print("11. 监听时还没有消息的任务")
+    b = Box(root, "empty-one", hub, empty=True)
+    assert_eq(b.watch()["event"], "initialized", "空任务：开始监听")
+    m1 = b.say("第一条就点名")
+    assert_eq([m["id"] for m in b.watch()["messages"]], [m1], "第一条消息正常唤醒，不会被当成起点跳过")
+    b.close()
+
+    b = Box(root, "empty-many", hub, empty=True)
+    b.watch()
+    ids = [b.say(f"m{i}") for i in range(65)]
+    assert_eq([m["id"] for m in b.watch()["messages"]], ids, "两次轮询之间来了 65 条（超过一页）：全部按顺序送达")
+    b.close()
+
+    b = Box(root, "not-empty", hub)
+    b.say("监听之前的旧消息")
+    assert_eq(b.watch()["event"], "initialized", "第一次监听已有消息的任务：仍从最新一条开始，不重放历史")
+    b.close()
+
+
 def main() -> int:
     print("=== 本地任务状态 ===")
     with tempfile.TemporaryDirectory() as tmp:
@@ -313,6 +333,7 @@ def main() -> int:
             confirm_while_polling(Path(tmp), hub)
             confirm_while_generating(Path(tmp), hub)
             damaged_runner_files(Path(tmp), hub)
+            empty_task(Path(tmp), hub)
         why = real_hub.baseline_unavailable()
         if why:
             print(f"  [跳过] 第 6 组：{why}")

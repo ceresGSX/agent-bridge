@@ -183,6 +183,7 @@ def _evaluate_watch_item(
     # 取消息期间有人确认过：这一轮作废，下一轮按新位置重新取
     superseded = (False, min_poll, {"event": "state_changed", "task_id": task_id, "poll_after_sec": min_poll})
     now = now_utc_iso()
+    was_empty = bool(state["last_poll_at"]) and not state["fetched_after_id"]  # 以前监听过，当时还没有消息
     state["last_poll_at"] = now
 
     if state.get("pending_events"):
@@ -211,7 +212,7 @@ def _evaluate_watch_item(
             state["fetched_after_id"] = init_after_id
             state["acked_after_id"] = init_after_id
         else:
-            recover_cursor(hub, state_path, state, remote_last_id)
+            recover_cursor(hub, state_path, state, remote_last_id, was_empty)
             if state.get("recovery"):
                 print(f"[watch_task] {task_id}：{state['recovery']['notice']}", file=sys.stderr)
             if state["fetched_after_id"] == remote_last_id:
