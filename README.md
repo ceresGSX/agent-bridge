@@ -158,7 +158,8 @@ codex mcp add agent-bridge -- "<目录>/.venv/bin/python" "<目录>/mcp_server.p
 ## 8. 开发
 
 ```bash
-for t in tests/test_*.py; do client/.venv/bin/python "$t" || echo "失败：$t"; done
+client/.venv/bin/python tests/run_all.py          # 全部
+client/.venv/bin/python tests/run_all.py --fast   # 只跑快的
 ```
 
 测试全部离线，不会连接正式 Hub。其中 Hub 契约测试直接运行 Worker 源码，需要 Node.js 22.13 或更新；没有时会打印“跳过”，不代表通过。

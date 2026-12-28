@@ -1,5 +1,5 @@
 """
-Agent Bridge Official External Wakeup Runner for Codex CLI (v2.11.1)
+Agent Bridge Official External Wakeup Runner for Codex CLI (v2.12.0)
 
 开箱即用的 Codex 零 Token 外部唤醒封装：
 1. 持有独立外层 runner 锁（覆盖 唤醒 → 生成 → 发帖 → --ack 全周期，防止交接窗口双实例并行）；
@@ -317,7 +317,7 @@ def _ack_explicit(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Agent Bridge Official External Wakeup Runner for Codex CLI (v2.11.1)")
+    parser = argparse.ArgumentParser(description="Agent Bridge Official External Wakeup Runner for Codex CLI (v2.12.0)")
     parser.add_argument("--config", required=True, help="Path to config.json")
     parser.add_argument("--task-id", required=True, help="Task ID to watch")
     parser.add_argument("--subscription", default="default", help="Local cursor subscription name")

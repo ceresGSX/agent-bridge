@@ -65,9 +65,9 @@ def try_symlink(link: Path, target: Path) -> bool:
 class Release:
     """内存里的一次发布：可注入有缺陷的代码。"""
 
-    def __init__(self, key, seq: int, version: str = "v2.11.2", patch=None, commit: str = "", **over) -> None:
+    def __init__(self, key, seq: int, version: str = "v2.12.1", patch=None, commit: str = "", **over) -> None:
         self.blobs = {n: source(n) for n in rv.CORE_MODULES}
-        self.edit("hub_api.py", 'CLIENT_VERSION = "v2.11.1"', f'CLIENT_VERSION = "{version}"')
+        self.edit("hub_api.py", 'CLIENT_VERSION = "v2.12.0"', f'CLIENT_VERSION = "{version}"')
         self.edit("mcp_core.py", "from __future__ import annotations", f"from __future__ import annotations\n# seq {seq}")
         for args in patch or ():
             self.edit(*args)
@@ -224,7 +224,7 @@ def group_policy() -> None:
         assert_true(600 < wait < 1200, "下载失败后约 15 分钟重试")
         syntax = Release(key, 4, patch=[("mcp_core.py", "import json", "import nonexistent_xyz")])
         assert_eq(n.update(syntax)["code"], "self_check_failed", "自检失败不激活")
-        wrong = Release(key, 5, version="v2.11.2", patch=[("hub_api.py", '"v2.11.2"', '"v2.11.7"')])
+        wrong = Release(key, 5, version="v2.12.1", patch=[("hub_api.py", '"v2.12.1"', '"v2.12.6"')])
         assert_eq(n.update(wrong)["code"], "version_mismatch", "清单与代码版本不一致")
         assert_eq((n.active, n.leftovers()), (n.v0, []), "以上失败均未改动 ACTIVE")
 
@@ -583,7 +583,7 @@ def _bad_release(label: str, patch, reason: str) -> None:
         try:
             n = live.node
             # 旧版若抢先轮询到这条消息就会正常唤醒退出，坏版本根本没有运行：让它只能由新版先看到
-            live.hub.held, live.hub.hold_from = {"m-critical"}, "v2.11.1"
+            live.hub.held, live.hub.hold_from = {"m-critical"}, "v2.12.0"
             live.post("m-critical")
             assert_eq(n.update(Release(key, 2, patch=patch))["result"], "activated", f"{label}：坏版本通过自检并激活")
             live.wait(lambda: n.state["release"]["status"] == "failed", "回滚", timeout=60)
@@ -695,7 +695,7 @@ def group_release() -> None:
         key = release.load_key(kpath, "long-enough-pass")
 
         (repo / "client" / "hub_api.py").write_text("dirty worktree", encoding="utf-8")
-        m1 = release.build_manifest(repo, c1, "v2.11.1", 1, 60, None, None)
+        m1 = release.build_manifest(repo, c1, "v2.12.0", 1, 60, None, None)
         assert_eq(m1["hot_reloadable"], False, "首次发布默认不可热切")
         assert_eq(m1["files"]["hub_api.py"]["sha256"], hashlib.sha256(source("hub_api.py")).hexdigest(),
                   "哈希取自 commit，不受工作区改动影响")
@@ -707,20 +707,20 @@ def group_release() -> None:
         core.write_text(core.read_text(encoding="utf-8") + "\n# x\n", encoding="utf-8")
         git("commit", "-qam", "core only")
         c2 = git("rev-parse", "HEAD")
-        assert_eq(release.build_manifest(repo, c2, "v2.11.1", 2, 60, None, m1)["hot_reloadable"], True, "只改核心模块：可热切")
-        fails(lambda: release.build_manifest(repo, c2, "v2.11.1", 1, 60, None, m1), "序号必须递增")
+        assert_eq(release.build_manifest(repo, c2, "v2.12.0", 2, 60, None, m1)["hot_reloadable"], True, "只改核心模块：可热切")
+        fails(lambda: release.build_manifest(repo, c2, "v2.12.0", 1, 60, None, m1), "序号必须递增")
         fails(lambda: release.build_manifest(repo, c2, "v2.9.9", 2, 60, None, m1), "版本号与代码不一致")
-        fails(lambda: release.build_manifest(repo, "main", "v2.11.1", 2, 60, None, m1), "拒绝分支名")
+        fails(lambda: release.build_manifest(repo, "main", "v2.12.0", 2, 60, None, m1), "拒绝分支名")
         shell = repo / "client" / "watch_launcher.py"
         shell.write_text(shell.read_text(encoding="utf-8") + "\n# x\n", encoding="utf-8")
         git("commit", "-qam", "shell")
         c3 = git("rev-parse", "HEAD")
-        assert_eq(release.build_manifest(repo, c3, "v2.11.1", 3, 60, None, m1, allow_shell_change=True)["hot_reloadable"], False, "确认改外壳后：自动标为不可热切")
-        fails(lambda: release.build_manifest(repo, c3, "v2.11.1", 3, 60, None, m1), "改了外壳：没有显式确认就拒绝发布")
-        fails(lambda: release.build_manifest(repo, c3, "v2.11.1", 3, 60, True, m1, allow_shell_change=True), "改了外壳：不能强行标为可热切")
+        assert_eq(release.build_manifest(repo, c3, "v2.12.0", 3, 60, None, m1, allow_shell_change=True)["hot_reloadable"], False, "确认改外壳后：自动标为不可热切")
+        fails(lambda: release.build_manifest(repo, c3, "v2.12.0", 3, 60, None, m1), "改了外壳：没有显式确认就拒绝发布")
+        fails(lambda: release.build_manifest(repo, c3, "v2.12.0", 3, 60, True, m1, allow_shell_change=True), "改了外壳：不能强行标为可热切")
 
         r = subprocess.run([sys.executable, str(CLIENT_DIR / "release.py"), "--repo", str(repo), "sign", "--key", str(kpath),
-                            "--commit", c2, "--version", "v2.11.1", "--seq", "2"], input="long-enough-pass\n",
+                            "--commit", c2, "--version", "v2.12.0", "--seq", "2"], input="long-enough-pass\n",
                            capture_output=True, text=True, timeout=30)
         assert_true(r.returncode == 1 and "交互式终端" in r.stderr, "非交互环境（如 agent 后台命令）无法签名")
         assert_true(not (repo / au.MANIFEST_NAME).exists(), "拒绝后没有写出清单")
@@ -739,9 +739,9 @@ def group_release() -> None:
             git("commit", "-qam", label)
             c = git("rev-parse", "HEAD")
             if ok:
-                assert_eq(release.build_manifest(repo, c, "v2.11.1", 4, 60, None, m1)["hot_reloadable"], True, label)
+                assert_eq(release.build_manifest(repo, c, "v2.12.0", 4, 60, None, m1)["hot_reloadable"], True, label)
             else:
-                fails(lambda: release.build_manifest(repo, c, "v2.11.1", 4, 60, None, m1), label)
+                fails(lambda: release.build_manifest(repo, c, "v2.12.0", 4, 60, None, m1), label)
 
 
 GROUPS = {k[len("group_"):]: v for k, v in list(globals().items()) if k.startswith("group_")}

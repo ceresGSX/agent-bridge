@@ -48,7 +48,7 @@ python client/release.py verify --public-key <公钥>
 每次发版都要递增 patch 版本号（如 v2.9.1 → v2.9.2）和 `--seq`。只增加 `--seq` 也能升级，但 Hub 的新版提示不会生效，从机要等到下一次定时检查。
 
 先推送代码 commit，再把 `RELEASE_MANIFEST.json` 作为后续 commit 推送。口令只能在交互式终端输入。
-发布后把 `hub/src/index.js` 的 `RECOMMENDED_CLIENT_VERSION` 改成新版本并重新部署 Hub，否则从机收不到“有新版”的提示，要等到下一次定时检查。
+发布后把 `hub/src/config.js` 的 `RECOMMENDED_CLIENT_VERSION` 改成新版本并重新部署 Hub，否则从机收不到“有新版”的提示，要等到下一次定时检查。
 换钥时先让各机主把新公钥加进 `public_keys`，再改用新钥签名，最后移除旧公钥。
 
 ### 哪些能自动更新

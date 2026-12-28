@@ -27,14 +27,14 @@ def main() -> int:
     links = {m for m in re.findall(r"\]\(([^)]+\.md)\)", text)}
     scripts = set(re.findall(r"([a-z_]+\.py)\b", text))
     assert_eq([p for p in links if not (ROOT / p).is_file()], [], "链接的文档都存在")
-    assert_eq([p for p in scripts if not (ROOT / "client" / p).is_file()], [], "提到的脚本都存在")
+    assert_eq([p for p in scripts if not any((ROOT / d / p).is_file() for d in ("client", "tests"))], [], "提到的脚本都存在")
     npm = json.loads((ROOT / "hub" / "package.json").read_text(encoding="utf-8"))["scripts"]
     assert_eq([s for s in re.findall(r"npm run ([\w:]+)", text) if s not in npm], [], "提到的 npm 命令都存在")
 
     out = subprocess.run([sys.executable, str(ROOT / "client" / "activate.py"), "--help"], capture_output=True, check=False).stdout.decode("utf-8", "replace")
     assert_eq([f for f in re.findall(r"activate\.py (--[a-z]+)", text) if f not in out], [], "activate.py 的参数都存在")
 
-    hub = (ROOT / "hub" / "src" / "index.js").read_text(encoding="utf-8")
+    hub = (ROOT / "hub" / "src" / "config.js").read_text(encoding="utf-8")
     ver = lambda s: tuple(map(int, s.split(".")))  # noqa: E731
     recommended = ver(re.search(r'RECOMMENDED_CLIENT_VERSION = "v([\d.]+)"', hub)[1])
     current = ver(re.search(r'CLIENT_VERSION = "v([\d.]+)"', (ROOT / "client" / "hub_api.py").read_text(encoding="utf-8"))[1])

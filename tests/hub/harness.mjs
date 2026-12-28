@@ -10,15 +10,12 @@ import { pathToFileURL } from 'node:url';
 const SCHEMA = fs.readFileSync(new URL('../../hub/schema.sql', import.meta.url), 'utf8');
 export const DEFAULT_SOURCE = new URL('../../hub/src/index.js', import.meta.url);
 
-/** 优先以真实文件 URL 导入（支持 ES Modules 相对路径）；临时目录中的旧单文件回退 data URL。 */
+/** 拆成多个模块的按文件路径加载；旧的单文件没有声明 type:module，从内容加载。 */
 export async function loadWorker(source = DEFAULT_SOURCE) {
   const url = source instanceof URL ? source : pathToFileURL(String(source));
-  try {
-    return (await import(url.href)).default;
-  } catch {
-    const code = fs.readFileSync(source);
-    return (await import('data:text/javascript;base64,' + code.toString('base64'))).default;
-  }
+  const code = fs.readFileSync(url);
+  const modular = /^import /m.test(code.toString('utf8'));
+  return (await import(modular ? url.href : 'data:text/javascript;base64,' + code.toString('base64'))).default;
 }
 
 const isWrite = (sql) => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(sql) && !/INTO agents\b/i.test(sql);

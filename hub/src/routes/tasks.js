@@ -2,8 +2,9 @@
  * Agent Bridge Hub — Task CRUD, Atomic CAS Patch, Watch & Per-Member State Routes
  */
 
-import { HUB_VERSION, RECOMMENDED_CLIENT_VERSION } from "../index.js";
 import {
+  HUB_VERSION,
+  RECOMMENDED_CLIENT_VERSION,
   VALID_CADENCES,
   VALID_WATCH_MODES,
   VALID_WATCH_STATES,

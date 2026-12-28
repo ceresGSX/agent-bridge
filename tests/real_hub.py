@@ -13,7 +13,7 @@ from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
-BASELINE = "7c68c2919e332c94e459653949c55ffd2732f95b"  # v2.11.1：兼容测试里的“旧版”
+BASELINE_TREE = "8939e66586babef5a1d19ce2a3ab347186815778"  # v2.11.1 r3：兼容测试里的“旧版”。用树哈希，各机器 git am 后都找得到
 
 
 @functools.lru_cache(maxsize=None)
@@ -32,12 +32,12 @@ def node_cmd(script: str, *args: str) -> list[str]:
 
 @functools.lru_cache(maxsize=None)
 def _baseline_tar() -> bytes:
-    r = subprocess.run(["git", "-C", str(REPO_ROOT), "archive", BASELINE, "client", "hub"], capture_output=True, check=False)
+    r = subprocess.run(["git", "-C", str(REPO_ROOT), "archive", BASELINE_TREE, "client", "hub"], capture_output=True, check=False)
     return r.stdout if r.returncode == 0 else b""
 
 
 def baseline_unavailable() -> str:
-    return "" if _baseline_tar() else "拿不到 v2.11.1 基线提交（不是完整的 Git 检出）"
+    return "" if _baseline_tar() else "拿不到 v2.11.1 的代码（Git 历史里没有它的树）"
 
 
 def extract_baseline(dest: Path) -> Path:

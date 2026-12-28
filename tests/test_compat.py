@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import real_hub  # noqa: E402
 from client_box import CLIENT_DIR, Box, answer, assert_eq, assert_true  # noqa: E402
 
+import auto_updater  # noqa: E402
 import runtime_versions  # noqa: E402
 
 
@@ -196,6 +197,8 @@ def main() -> int:
                 print("PARTLY SKIPPED: 没有测试与 v2.11.1 的兼容")
                 return 0
             old = real_hub.extract_baseline(root / "v2.11.1")
+            changed = [n for n in auto_updater.SHELL_FILES if (old / "client" / n).read_bytes() != (CLIENT_DIR / n).read_bytes()]
+            assert_eq(changed, [], "固定外壳没有改动：各机器可以自动升级，不用手动安装")
             print("3. v2.11.1 客户端 + 新 Hub")
             daily_use(root, "old-new", old / "client", hub)
             print("4. v2.11.1 → 新版 → 退回 → 新版（新 Hub）")

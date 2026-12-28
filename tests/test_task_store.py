@@ -47,7 +47,7 @@ def single_owner() -> None:
 
 
 LOCK_WORKER = """
-import sys, time
+import os, sys, time
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import {module} as m
@@ -64,14 +64,19 @@ if who.startswith("runner"):
     ok, _ = m.acquire_runner_lock(d, "a", "t", who)
 else:
     ok, _ = m.acquire_task_lock(d, "a", "t", "default", who, "2099-01-01T00:00:00Z", 5)
-print("got" if ok else "busy", flush=True)
+print("got" if ok else "busy", os.getpid(), flush=True)
 sys.stdin.read()
 """
 
 
+STARTED: list[subprocess.Popen] = []
+
+
 def lock_worker(d: Path, who: str, start: float = 0, client: Path = CLIENT_DIR, module: str = "task_store") -> subprocess.Popen:
-    return subprocess.Popen([sys.executable, "-B", "-c", LOCK_WORKER.format(module=module), str(client), str(d), who, str(start)],
+    p = subprocess.Popen([sys.executable, "-B", "-c", LOCK_WORKER.format(module=module), str(client), str(d), who, str(start)],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    STARTED.append(p)
+    return p
 
 
 def finish(procs: list[subprocess.Popen], kill: bool = False) -> None:
@@ -81,6 +86,7 @@ def finish(procs: list[subprocess.Popen], kill: bool = False) -> None:
         p.stdin.close()
         p.wait(timeout=10)
         p.stdout.close()
+        STARTED.remove(p)
 
 
 def locks(tmp: Path) -> None:
@@ -92,18 +98,19 @@ def locks(tmp: Path) -> None:
         legacy.write_text(json.dumps({"pid": 2**22 + 12345, "watch_until": ""}), encoding="utf-8")
         start = time.time() + 1.0
         procs = [lock_worker(d, f"{who}-{i}", start) for i in range(6)]
-        got = [p.stdout.readline().strip() for p in procs]
+        said = [p.stdout.readline().split() for p in procs]  # Windows 的 venv 里 Popen.pid 是外层启动器，进程号要由子进程自己报
+        got = [w for w, _ in said]
         assert_eq(got.count("got"), 1, f"{who}：6 个进程同时接手一把失效锁，只有一个成功")
-        assert_eq(json.loads(legacy.read_text(encoding="utf-8"))["pid"], procs[got.index("got")].pid, f"{who}：旧锁文件写明持有者，v2.11.1 的进程也看得到")
+        assert_eq(json.loads(legacy.read_text(encoding="utf-8"))["pid"], int(said[got.index("got")][1]), f"{who}：旧锁文件写明持有者，v2.11.1 的进程也看得到")
         finish(procs, kill=True)
         p = lock_worker(d, f"{who}-next")
-        assert_eq(p.stdout.readline().strip(), "got", f"{who}：持有者被强杀后立即可以接手")
+        assert_eq(p.stdout.readline().split()[0], "got", f"{who}：持有者被强杀后立即可以接手")
         finish([p])
         # PID 被系统分给了别的进程：旧锁文件里的进程活着，但它并不持有锁
         info = {**json.loads(legacy.read_text(encoding="utf-8")), "pid": os.getpid()}
         legacy.write_text(json.dumps(info), encoding="utf-8")
         p = lock_worker(d, f"{who}-reuse")
-        assert_eq(p.stdout.readline().strip(), "got", f"{who}：PID 被别的程序复用也不会一直占着")
+        assert_eq(p.stdout.readline().split()[0], "got", f"{who}：PID 被别的程序复用也不会一直占着")
         finish([p])
 
 
@@ -117,9 +124,9 @@ def locks_with_old_version(tmp: Path) -> None:
     for first, second in ((old, CLIENT_DIR), (CLIENT_DIR, old)):
         d = tmp / f"mixed-{first == old}"
         a = lock_worker(d, "watcher-1", client=first, module="watch_task")
-        assert_eq(a.stdout.readline().strip(), "got", f"{'v2.11.1' if first == old else '新版'} 先启动")
+        assert_eq(a.stdout.readline().split()[0], "got", f"{'v2.11.1' if first == old else '新版'} 先启动")
         b = lock_worker(d, "watcher-2", client=second, module="watch_task")
-        assert_eq(b.stdout.readline().strip(), "busy", "另一个版本不会重复监听")
+        assert_eq(b.stdout.readline().split()[0], "busy", "另一个版本不会重复监听")
         finish([a, b])
 
 
@@ -320,8 +327,11 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         old_names(Path(tmp))
         single_owner()
-        locks(Path(tmp))
-        locks_with_old_version(Path(tmp))
+        try:
+            locks(Path(tmp))
+            locks_with_old_version(Path(tmp))
+        finally:
+            finish(list(STARTED), kill=True)  # 断言失败时也要关掉持锁进程，否则 Windows 删不掉临时目录
         why = real_hub.unavailable()
         if why:
             print(f"  [跳过] 其余部分需要真实 Hub：{why}")

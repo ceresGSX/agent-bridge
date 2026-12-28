@@ -9,6 +9,7 @@ Hub 契约测试：运行真实的 Worker 源码，而不是手写的模拟 Hub�
 from __future__ import annotations
 
 import importlib.util
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,14 @@ def assert_eq(got, want, label: str) -> None:
     if got != want:
         raise AssertionError(f"[FAIL] {label}: got={got!r}, want={want!r}")
     print(f"  [PASS] {label}")
+
+
+def entry_exports() -> None:
+    """workerd 把入口模块的具名导出当作处理程序；导出字符串常量时 wrangler dev 起不来，这里的其他测试看不出来。"""
+    code = "import(process.argv[1]).then((m) => console.log(Object.keys(m).join()))"
+    entry = (real_hub.REPO_ROOT / "hub" / "src" / "index.js").as_uri()
+    r = subprocess.run([shutil.which("node") or "node", "--no-warnings", "-e", code, entry], capture_output=True, text=True, timeout=30, check=False)
+    assert_eq((r.returncode, r.stdout.strip()), (0, "default"), "Worker 入口只有默认导出")
 
 
 def contract(source: Path | None = None, known_failing: str = "") -> None:
@@ -69,6 +78,7 @@ def main() -> int:
         print("SKIPPED: Hub 契约测试没有运行")
         return 0
     client = real_hub.REPO_ROOT / "client"
+    entry_exports()
     contract()
     python_client(client)
     why = real_hub.baseline_unavailable()

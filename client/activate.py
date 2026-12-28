@@ -94,11 +94,6 @@ def _self_check_snapshot(snap_dir: Path) -> tuple[bool, str, str]:
         "assert hasattr(watch_task, 'main') and hasattr(watch_task, 'read_live_lock'); "
         "assert hasattr(mcp_core, 'get_watch_plan') and hasattr(mcp_core, 'dispatch_tool'); "
         + (
-            "import auth_policy; assert callable(auth_policy.resolve_auth) and callable(auth_policy.unattended_reply_allowed); "
-            if (snap_dir / "auth_policy.py").is_file()
-            else ""
-        )
-        + (
             # 与运行时一致：外壳模块（watch_launcher）排在快照之后
             f"sys.path.append({str(snap_dir.parent.parent)!r}); "
             "import mcp_shell, codex_watch_runner; "

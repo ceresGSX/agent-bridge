@@ -6,8 +6,8 @@ import {
   HUB_VERSION,
   RECOMMENDED_CLIENT_VERSION,
   RELEASE_COMMIT,
-} from "./index.js";
-import { VALID_CADENCES } from "./config.js";
+  VALID_CADENCES,
+} from "./config.js";
 
 export function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
