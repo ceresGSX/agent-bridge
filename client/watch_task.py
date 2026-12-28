@@ -41,6 +41,8 @@ from task_store import (  # noqa: F401
     ack_state,
     acquire_task_lock,
     add_pending_human,
+    confirm_handled,
+    cursor_stamp,
     drop_answered_pending_human,
     fetch_all_since_cursor,
     forget_pending_human_report,
@@ -57,6 +59,7 @@ from task_store import (  # noqa: F401
     release_task_lock,
     resolve_pending_human,
     save_state_atomic,
+    save_state_if_unchanged,
     settle_acked_pending_human,
     state_file_path,
     sync_pending_human,
@@ -176,6 +179,9 @@ def _evaluate_watch_item(
     my_id = hub.agent_id
     task_id = str(watch_item.get("task_id") or "")
     state = load_state(state_path, my_id, task_id)
+    stamp = cursor_stamp(state)
+    # 取消息期间有人确认过：这一轮作废，下一轮按新位置重新取
+    superseded = (False, min_poll, {"event": "state_changed", "task_id": task_id, "poll_after_sec": min_poll})
     now = now_utc_iso()
     state["last_poll_at"] = now
 
@@ -209,7 +215,8 @@ def _evaluate_watch_item(
             if state.get("recovery"):
                 print(f"[watch_task] {task_id}：{state['recovery']['notice']}", file=sys.stderr)
             if state["fetched_after_id"] == remote_last_id:
-                save_state_atomic(state_path, state)
+                if not save_state_if_unchanged(state_path, state, stamp):
+                    return superseded
                 return False, suggested_poll, {
                     "event": "initialized",
                     "task_id": task_id,
@@ -220,8 +227,8 @@ def _evaluate_watch_item(
                 }
 
     if not remote_last_id or remote_last_id == state.get("fetched_after_id"):
-        if rev_changed:
-            save_state_atomic(state_path, state)
+        if rev_changed and not save_state_if_unchanged(state_path, state, stamp):
+            return superseded
         return False, suggested_poll, {
             "event": "idle",
             "task_id": task_id,
@@ -261,7 +268,8 @@ def _evaluate_watch_item(
     if wake_msgs:
         state["pending_events"] = wake_msgs
         state["last_wake_at"] = now
-        save_state_atomic(state_path, state)
+        if not save_state_if_unchanged(state_path, state, stamp):
+            return superseded
         return True, suggested_poll, {
             "event": "wake",
             "agent_id": my_id,
@@ -284,7 +292,8 @@ def _evaluate_watch_item(
     if not (state.get("recovery") or {}).get("may_have_missed"):
         state.pop("recovery", None)  # 恢复后取到的消息都不需要处理，不必再提示
     state["acked_after_id"] = state["fetched_after_id"]
-    save_state_atomic(state_path, state)
+    if not save_state_if_unchanged(state_path, state, stamp):
+        return superseded
     return False, suggested_poll, {
         "event": "skipped_batch",
         "task_id": task_id,

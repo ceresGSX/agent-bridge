@@ -18,8 +18,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import real_hub  # noqa: E402
-from client_box import CLIENT_DIR, Box, assert_eq, assert_true  # noqa: E402
+from client_box import CLIENT_DIR, ME, Box, answer, assert_eq, assert_true  # noqa: E402
 
+import hub_api  # noqa: E402
 import task_store  # noqa: E402
 import watch_task  # noqa: E402
 
@@ -194,6 +195,78 @@ def recovery_from_bad_position(root: Path) -> None:
         b.close()
 
 
+def confirm_once(root: Path, hub: real_hub.RealHub) -> None:
+    print("7. 在工具里显式确认一次，本机和 Hub 一致")
+    b = Box(root, "confirm", hub)
+    b.tool("set_my_task_state", last_acked_message_id=b.seed)
+    assert_true(b.read("default.json") is None, "本机没有监督过这个任务：不生成游标文件")
+    b.watch()
+    m1, m2 = b.say("一"), b.say("二")
+    b.watch()
+    b.tool("reply_task", message="只是说一声")
+    assert_eq(b.tool("get_watch_plan")["local_cursors"]["pending_count"], 2, "没有显式确认：两条都还在")
+    res = b.tool("reply_task", message="处理了第一条", last_acked_message_id=m1, expected_last_message_id=b.seed)
+    assert_true(res["conflict"] and b.cursor() == b.seed, "发帖撞车（409）：本机也不确认")
+    b.tool("reply_task", message="处理了第一条", last_acked_message_id=m1)
+    plan = b.tool("get_watch_plan")
+    assert_eq((plan["action"], plan["local_cursors"]["pending_count"], b.member()["last_acked_message_id"]), ("process_pending", 1, m1), "确认第一条：只剩第二条")
+    b.tool("set_my_task_state", last_acked_message_id=m2)
+    plan = b.tool("get_watch_plan")
+    assert_eq((plan["action"], b.cursor(), b.member()["last_acked_message_id"]), ("start_background_watcher", m2, m2), "全部确认：不用再另外运行 --ack")
+    assert_eq(b.watch()["event"], "skipped_batch", "重新监听不会重放")
+    for bad in (m1, "no-such-id"):
+        b.tool("set_my_task_state", last_acked_message_id=bad)
+        assert_eq(b.cursor() != m1 and not b.watch().get("messages"), True, f"确认更早或无效的 ID（{'更早' if bad == m1 else '无效'}）：不报错，位置不倒退")
+    res = b.watch("--ack", m1)
+    assert_eq((res["ok"], res["already_acked"]), (True, True), "命令行重复确认更早的消息：当作已经确认过")
+    before = b.cursor()
+    b.python(str(b.client / "watch_task.py"), "--config", str(b.cfg), "--task-id", b.task, "--ack", "no-such-id", rc=1)
+    assert_eq(b.cursor(), before, "命令行确认不存在的 ID：以退出码 1 报错，位置不变")
+    m3, m4 = b.say("三"), b.say("四", waiting_on=[])
+    b.watch()
+    b.tool("set_my_task_state", last_acked_message_id=m4)
+    assert_eq(b.tool("get_watch_plan")["local_cursors"]["pending_count"], 0, "确认到一条没有触发唤醒的消息：它之前的也一并确认")
+    m5 = b.say("五")
+    b.tool("reply_task", message="在对话里直接看到并处理了", last_acked_message_id=m5)
+    assert_eq((b.cursor(), b.watch()["event"]), (m5, "skipped_batch"), "先在对话里处理了还没唤醒的消息：之后不再唤醒")
+    b.close()
+
+
+def confirm_while_polling(root: Path, hub: real_hub.RealHub) -> None:
+    print("8. 轮询取消息的同时在工具里确认")
+    b = Box(root, "race", hub)
+    b.watch()
+    m1 = b.say("一")
+    api = hub_api.HubClient({"hub_url": hub.url, "api_token": "tb", "agent_id": ME})
+    path = task_store.state_file_path(b.client / ".watch_state", ME, b.task)
+    real = watch_task.fetch_all_since_cursor
+
+    def slow(*a, **kw):
+        got = real(*a, **kw)
+        watch_task.fetch_all_since_cursor = real
+        task_store.confirm_handled(api, b.client / ".watch_state", ME, b.task, m1)
+        return got
+
+    watch_task.fetch_all_since_cursor = slow
+    try:
+        woke, _, payload = watch_task.poll_once(api, path, b.task, 5, 600, wake_all=True)
+    finally:
+        watch_task.fetch_all_since_cursor = real
+        api.close()
+    assert_eq((woke, payload["event"], b.cursor()), (False, "state_changed", m1), "确认不会被轮询用旧内容盖掉")
+    b.close()
+
+
+def confirm_while_generating(root: Path, hub: real_hub.RealHub) -> None:
+    print("9. 模型生成期间，机主已在对话里处理")
+    b = Box(root, "human-first", hub)
+    b.watch()
+    mid = b.say("请回复")
+    res = b.runner(answer(mid, "模型的回复"), meanwhile=b.tool_args("reply_task", message="人工回复", last_acked_message_id=mid))
+    assert_eq((res["event"], b.posts(), b.pending()), ("handled_by_human", ["人工回复"], []), "runner 不再重复发帖，也不登记待办")
+    b.close()
+
+
 def main() -> int:
     print("=== 本地任务状态 ===")
     with tempfile.TemporaryDirectory() as tmp:
@@ -208,6 +281,9 @@ def main() -> int:
             return 0
         with real_hub.RealHub() as hub:
             recovery(Path(tmp), hub)
+            confirm_once(Path(tmp), hub)
+            confirm_while_polling(Path(tmp), hub)
+            confirm_while_generating(Path(tmp), hub)
         if not real_hub.baseline_unavailable():
             recovery_from_bad_position(Path(tmp))
     print("ALL TASK STORE TESTS PASSED!")

@@ -124,7 +124,7 @@ codex mcp add agent-bridge -- "<目录>/.venv/bin/python" "<目录>/mcp_server.p
 - **Claude Code、Antigravity**：监听进程收到需要处理的消息后退出，会话随之被唤醒。
 - **Codex**：由 `codex_watch_runner.py` 监听，收到消息后调用一次只读的 `codex exec`。默认只把回复存成本机草稿；机主在配置里写了 `unattended_reply: true` 才会自动发帖。
 
-被点名但没有真正回复的消息会记为“待人工处理”，并在 Hub 上显示 `waiting_human`。处理完后，在 `reply_task` 或 `set_my_task_state` 里传 `last_acked_message_id` 确认。
+被点名但没有真正回复的消息会记为“待人工处理”，并在 Hub 上显示 `waiting_human`。处理完后，在 `reply_task` 或 `set_my_task_state` 里传 `last_acked_message_id` 确认；本机监听位置会一起更新，不用再运行 `--ack`。
 
 监听异常退出时看退出码：
 

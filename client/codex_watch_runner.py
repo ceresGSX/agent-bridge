@@ -154,10 +154,19 @@ def _build_codex_prompt(
     return "\n".join(lines)
 
 
-def _record_exhausted(state_dir: Path, agent_id: str, task_id: str, msgs: list[dict[str, Any]], detail: str) -> None:
+def _still_pending(cursor_path: Path, agent_id: str, task_id: str, msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """去掉模型生成期间机主已在交互会话里确认过的消息。"""
+    ids = task_store.pending_ids(task_store.load_state(cursor_path, agent_id, task_id))
+    return [m for m in msgs if str(m.get("id") or "") in ids]
+
+
+def _record_exhausted(
+    state_dir: Path, cursor_path: Path, agent_id: str, task_id: str, msgs: list[dict[str, Any]], detail: str
+) -> None:
     """重试耗尽：整批都没有处理，全部登记待办。登记失败也不影响按退出码 3 停止。"""
     try:
-        task_store.add_pending_human(state_dir, agent_id, task_id, msgs, "retry_exhausted", detail)
+        left = _still_pending(cursor_path, agent_id, task_id, msgs)
+        task_store.add_pending_human(state_dir, agent_id, task_id, left, "retry_exhausted", detail)
     except Exception as exc:
         print(f"[codex_watch_runner] pending_human 登记失败: {exc}", file=sys.stderr)
 
@@ -389,6 +398,7 @@ def main() -> int:
         _stop_when_parent_dies(outer_pid)
     started_version = runtime_versions.resolve_code_dir(client_dir)[0]
 
+    cursor_path = task_store.state_file_path(state_dir, agent_id, args.task_id, args.subscription)
     batch_failures = task_store.load_retry_counts(state_dir, agent_id, args.task_id)
     max_retries = max(1, int(args.max_retries))
     auth_failures = 0
@@ -543,7 +553,7 @@ def main() -> int:
                         if args.once:
                             return 0
                         continue
-                    _record_exhausted(state_dir, agent_id, args.task_id, msgs, "持久化失败计数已达上限")
+                    _record_exhausted(state_dir, cursor_path, agent_id, args.task_id, msgs, "持久化失败计数已达上限")
                     _sync_pending_human(hub, state_dir, args.task_id)
                     print(
                         json.dumps(
@@ -615,6 +625,18 @@ def main() -> int:
                     inflight_path.unlink(missing_ok=True)
                     raise ValueError(f"无效 ack_up_to={ack_id!r}")
 
+                # 生成期间机主可能已在交互会话里处理并确认：不再发帖，也不登记待办
+                handled = msgs[: batch_ids.index(ack_id) + 1] if ack_id in batch_ids else msgs
+                still = _still_pending(cursor_path, agent_id, args.task_id, handled)
+                if batch_ids and ack_id not in [str(m.get("id") or "") for m in still]:
+                    inflight_path.unlink(missing_ok=True)
+                    if batch_failures.pop(batch_key, None) is not None:
+                        task_store.save_retry_counts(state_dir, agent_id, args.task_id, batch_failures)
+                    print(json.dumps({"ok": True, "event": "handled_by_human", "task_id": args.task_id, "batch_key": batch_key}, ensure_ascii=False))
+                    if args.once:
+                        return 0
+                    continue
+
                 # 发帖前重新读取 config.json，硬校验 auth.direct_reply（防止生成期间机主撤销权限）
                 fresh_cfg = hub_api.load_config(cfg_path)
                 fresh_direct_reply = mcp_core.unattended_reply_allowed(fresh_cfg, args.task_id)
@@ -656,12 +678,11 @@ def main() -> int:
                         draft_saved_path = str(dp)
 
                 # 已读不等于已处理：没有真正回复的点名消息先落盘登记，再推进游标，最后上报 Hub
-                handled = msgs[: batch_ids.index(ack_id) + 1] if ack_id in batch_ids else msgs
                 needs_human = result.get("needs_human") is True
-                named = [m for m in handled if task_store.is_named(m, agent_id)]
+                named = [m for m in still if task_store.is_named(m, agent_id)]
                 pending_msgs: list[dict[str, Any]] = []
                 if draft_saved_path or needs_human:
-                    pending_msgs = named or handled[-1:]
+                    pending_msgs = named or still[-1:]
                 elif posted_msg is None:
                     pending_msgs = named
                 if pending_msgs:
@@ -714,7 +735,7 @@ def main() -> int:
                     file=sys.stderr,
                 )
                 if batch_key and fails >= max_retries:
-                    _record_exhausted(state_dir, agent_id, args.task_id, msgs, str(exc))
+                    _record_exhausted(state_dir, cursor_path, agent_id, args.task_id, msgs, str(exc))
                     _sync_pending_human(hub, state_dir, args.task_id)
                 if args.once or fails >= max_retries:
                     print(

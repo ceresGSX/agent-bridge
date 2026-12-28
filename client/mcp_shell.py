@@ -286,7 +286,7 @@ def reply_task(
     member_note: str | None = None,
     last_acked_message_id: str = "",
 ) -> str:
-    """在某个任务下追加回复消息（支持 409 防撞车、幂等去重、waiting_on=[] 纯同步免回复；仅显式传 last_acked_message_id 时才更新已读游标）。"""
+    """在某个任务下追加回复消息（支持 409 防撞车、幂等去重、waiting_on=[] 纯同步免回复；仅显式传 last_acked_message_id 时才更新已读游标，本机监听位置同时推进）。"""
     return _call_tool(
         "reply_task",
         task_id=task_id,

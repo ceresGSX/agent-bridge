@@ -430,15 +430,15 @@ def _pending_human_view(state_dir: Path, agent_id: str, task_id: str, watch_task
 def _settle_pending_human(
     res: Any, hub: Any, client_dir: Path, watch_task_mod: Any, task_id: str, ack_id: str, state_changed: bool
 ) -> Any:
-    """发帖或改状态成功之后：按显式 ACK 清除待办，并在返回值里提醒剩余。这里出错不影响已经成功的操作。"""
+    """发帖或改状态成功之后：按显式 ACK 推进本机游标、清除待办，并在返回值里提醒剩余。这里出错不影响已经成功的操作。"""
     state_dir = client_dir / ".watch_state"
     if not isinstance(res, dict) or res.get("conflict"):
         return res
     try:
+        if ack_id:
+            watch_task_mod.confirm_handled(hub, state_dir, hub.agent_id, task_id, ack_id)
         if not watch_task_mod.pending_human_path(state_dir, hub.agent_id, task_id).is_file():
             return res
-        if ack_id:
-            watch_task_mod.resolve_pending_human(hub, state_dir, hub.agent_id, task_id, ack_id)
         if state_changed:
             watch_task_mod.forget_pending_human_report(state_dir, hub.agent_id, task_id)
         left = watch_task_mod.load_pending_human(state_dir, hub.agent_id, task_id)["items"]
@@ -449,7 +449,7 @@ def _settle_pending_human(
             )}
         watch_task_mod.sync_pending_human(hub, state_dir, hub.agent_id, task_id)
     except Exception as exc:
-        res = {**res, "_pending_human_error": f"操作本身已成功，但待办清单未能同步：{exc}"}
+        res = {**res, "_pending_human_error": f"操作本身已成功，但本机的监听位置或待办清单未能同步：{exc}"}
     return res
 
 
@@ -498,7 +498,7 @@ def get_watch_plan(
     if pending:
         action = "process_pending"
         mode = "process_pending"
-        reason = f"本地存在 {len(pending)} 条未确认事件，请先处理并用 --ack <msg_id> 或 --ack-and-watch <msg_id> 显式确认后再启动下一轮监督。"
+        reason = f"本地存在 {len(pending)} 条未确认事件，请先处理并显式确认，再启动下一轮监督：在 reply_task 或 set_my_task_state 里传 last_acked_message_id，或运行 --ack <msg_id> / --ack-and-watch <msg_id>，做一次即可。"
         command_argv: list[str] = []
     elif cadence == "paused":
         action = "do_not_watch"

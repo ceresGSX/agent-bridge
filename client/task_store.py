@@ -22,7 +22,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 import httpx
 
@@ -444,6 +444,92 @@ def fetch_all_since_cursor(
     return all_msgs, cursor
 
 
+class AckRejected(ValueError):
+    """要确认的消息不存在，或无法判断先后。"""
+
+
+def pending_ids(state: dict[str, Any]) -> list[str]:
+    return [str(m.get("id") or "") for m in state.get("pending_events") or []]
+
+
+def cursor_stamp(state: dict[str, Any]) -> tuple[Any, ...]:
+    return state.get("fetched_after_id"), state.get("explicit_acked_after_id"), pending_ids(state)
+
+
+def save_state_if_unchanged(path: Path, state: dict[str, Any], stamp: tuple[Any, ...]) -> bool:
+    """轮询联网取消息时不持锁，写回前要核对：游标已不是当初读到的样子（stamp），说明期间有人确认过，放弃这一轮。"""
+    with _state_lock(path.parent, state["task_id"]):
+        if cursor_stamp({**_empty_state("", ""), **(_read_json(path, dict) or {})}) != stamp:
+            return False
+        save_state_atomic(path, state)
+        return True
+
+
+def _ids_after(hub: HubClient, task_id: str, ack_id: str, fetched_id: str) -> set[str]:
+    """Hub 上晚于 ack_id 的消息。消息不存在，或看不出它与本机已取到的位置谁先谁后，抛 AckRejected。"""
+    try:
+        later = {str(m.get("id") or "") for m in fetch_all_since_cursor(hub, task_id, ack_id)[0]}
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 404:
+            raise
+        raise AckRejected(f"拒绝确认 {ack_id}：本任务中没有这条消息") from exc
+    if fetched_id not in later and ack_id not in {
+        str(m.get("id") or "") for m in fetch_all_since_cursor(hub, task_id, fetched_id)[0]
+    }:
+        raise AckRejected(f"拒绝确认 {ack_id}：无法判断它与本机已取到的 {fetched_id} 谁先谁后")
+    return later
+
+
+def _advance_cursor(
+    path: Path, agent_id: str, task_id: str, ack_id: str, hub: HubClient | None
+) -> tuple[dict[str, Any], list[str]]:
+    """已读：把游标推进到 ack_id（空表示已取到的最新一条），只前进不后退。返回结果和这次确认掉的消息 ID。"""
+    asked: tuple[str, set[str]] | None = None  # (查询时已取到的位置, 晚于 ack_id 的消息)
+    while True:
+        load_state(path, agent_id, task_id)  # 只为处理损坏的文件；真正使用的内容在锁内重新读
+        with _state_lock(path.parent, task_id):
+            state = {**_empty_state(agent_id, task_id), **(_read_json(path, dict) or {})}
+            pending, ids, fetched = state["pending_events"] or [], pending_ids(state), state["fetched_after_id"]
+            keep: list[dict[str, Any]] | None = None
+            stale = False
+            if not ack_id or not fetched or fetched == ack_id:
+                fetched, keep = ack_id or fetched, []
+            elif ack_id in ids:
+                keep = pending[ids.index(ack_id) + 1 :]
+            elif ack_id == state["acked_after_id"]:
+                keep = pending
+            elif asked and asked[0] == fetched:
+                if fetched in asked[1]:
+                    keep = [m for m, mid in zip(pending, ids) if mid in asked[1]]
+                    stale = len(keep) == len(pending)
+                else:
+                    fetched, keep = ack_id, []
+            if keep is not None:
+                if not stale:
+                    if fetched:
+                        state["acked_after_id"] = state["explicit_acked_after_id"] = ack_id or fetched
+                    state["fetched_after_id"] = fetched
+                    state["pending_events"] = keep
+                    if not keep:
+                        state["skipped_buffer"] = []
+                        state.pop("recovery", None)
+                    state["last_acked_at"] = now_utc_iso()
+                    save_state_atomic(path, state)
+                kept = pending_ids({"pending_events": keep})
+                return {
+                    "ok": True,
+                    "event": "acked",
+                    "agent_id": agent_id,
+                    "task_id": task_id,
+                    "acked_after_id": state["acked_after_id"],
+                    "remaining_pending": len(keep),
+                    **({"already_acked": True} if stale else {}),
+                }, [mid for mid in ids if mid not in kept]
+        if hub is None:
+            raise AckRejected(f"拒绝确认 {ack_id}：本地 pending_events 中不存在该 ID 且无法联网校验顺序")
+        asked = (fetched, _ids_after(hub, task_id, ack_id, fetched))
+
+
 def ack_state(
     state_path: Path,
     agent_id: str,
@@ -451,62 +537,8 @@ def ack_state(
     ack_id: str = "",
     hub: HubClient | None = None,
 ) -> dict[str, Any]:
-    state = load_state(state_path, agent_id, task_id)
-    now = now_utc_iso()
-    if ack_id:
-        pending = state.get("pending_events") or []
-        idx = -1
-        for i, m in enumerate(pending):
-            if str(m.get("id") or "") == ack_id:
-                idx = i
-                break
-        if idx >= 0:
-            state["acked_after_id"] = ack_id
-            state["explicit_acked_after_id"] = ack_id
-            state["pending_events"] = pending[idx + 1 :]
-            if not state.get("fetched_after_id"):
-                state["fetched_after_id"] = ack_id
-        elif not state.get("fetched_after_id") or state.get("fetched_after_id") == ack_id:
-            state["acked_after_id"] = ack_id
-            state["explicit_acked_after_id"] = ack_id
-            state["fetched_after_id"] = ack_id
-            state["pending_events"] = []
-        elif hub is not None:
-            # 确认 ID 不在本地 pending_events 中：向 Hub 验证其是否严格晚于当前 fetched_after_id（防无效 ID 与游标回退，同时避免通过 MCP 先读到更新消息后反复重放）
-            newer_msgs, _ = fetch_all_since_cursor(hub, task_id, state.get("fetched_after_id") or "")
-            newer_ids = [str(m.get("id") or "") for m in newer_msgs]
-            if ack_id in newer_ids:
-                state["acked_after_id"] = ack_id
-                state["explicit_acked_after_id"] = ack_id
-                state["fetched_after_id"] = ack_id
-                state["pending_events"] = []
-            elif ack_id == state.get("acked_after_id"):
-                state["explicit_acked_after_id"] = ack_id  # 幂等重复确认同一游标
-            else:
-                raise ValueError(
-                    f"拒绝 --ack-up-to={ack_id}：该消息 ID 无效或早于本地已拉取游标 {state.get('fetched_after_id')}（禁止游标回退）"
-                )
-        else:
-            raise ValueError(
-                f"拒绝 --ack-up-to={ack_id}：本地 pending_events 中不存在该 ID 且无法联网校验顺序"
-            )
-    elif state.get("fetched_after_id"):
-        state["acked_after_id"] = state["fetched_after_id"]
-        state["explicit_acked_after_id"] = state["fetched_after_id"]
-        state["pending_events"] = []
-    if not state.get("pending_events"):
-        state["skipped_buffer"] = []
-        state.pop("recovery", None)
-    state["last_acked_at"] = now
-    save_state_atomic(state_path, state)
-    return {
-        "ok": True,
-        "event": "acked",
-        "agent_id": agent_id,
-        "task_id": task_id,
-        "acked_after_id": state["acked_after_id"],
-        "remaining_pending": len(state.get("pending_events") or []),
-    }
+    """已读：只推进游标，不动待办清单。早于当前位置的确认当作已经做过；消息不存在则抛 AckRejected。"""
+    return _advance_cursor(state_path, agent_id, task_id, ack_id, hub)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -613,10 +645,27 @@ def import_legacy_drafts(state_dir: Path, agent_id: str, task_id: str) -> None:
         _save_pending_human(state_dir, agent_id, task_id, data)
 
 
-def resolve_pending_human(hub: HubClient, state_dir: Path, agent_id: str, task_id: str, ack_id: str) -> int:
+def confirm_handled(hub: HubClient, state_dir: Path, agent_id: str, task_id: str, ack_id: str) -> None:
+    """
+    已处理：人工在交互工具里显式确认到 ack_id。推进默认订阅的游标，并清除待办。
+    本机没有监督过这个任务时不生成游标文件；ack_id 无效时保持原样，不报错（对应的发帖已经成功）。
+    """
+    path = state_file_path(state_dir, agent_id, task_id)
+    passed: list[str] = []
+    if path.is_file() and load_state(path, agent_id, task_id)["fetched_after_id"]:
+        with contextlib.suppress(AckRejected):
+            passed = _advance_cursor(path, agent_id, task_id, ack_id, hub)[1]
+    if pending_human_path(state_dir, agent_id, task_id).is_file():
+        resolve_pending_human(hub, state_dir, agent_id, task_id, ack_id, passed)
+
+
+def resolve_pending_human(
+    hub: HubClient, state_dir: Path, agent_id: str, task_id: str, ack_id: str, passed: Iterable[str] = ()
+) -> int:
     """
     人工显式确认到 ack_id：清除该条及更早的待办，返回剩余条数。
     先后顺序以 Hub 为准；查不到 ack_id 或无法判断先后的一律保留，宁可多提醒。
+    passed 是游标刚越过的消息：不会再重放，不必记入 resolved。
     """
     items = load_pending_human(state_dir, agent_id, task_id)["items"]
     done = {ack_id} & {str(it.get("message_id")) for it in items}
@@ -638,7 +687,7 @@ def resolve_pending_human(hub: HubClient, state_dir: Path, agent_id: str, task_i
         cleared = [it for it in data["items"] if it.get("message_id") in done]
         if cleared:
             data["items"] = [it for it in data["items"] if it.get("message_id") not in done]
-            data["resolved"].extend(it["message_id"] for it in cleared if not it.get("acked"))
+            data["resolved"].extend(it["message_id"] for it in cleared if not it.get("acked") and it["message_id"] not in passed)
             _save_pending_human(state_dir, agent_id, task_id, data)
         return len(data["items"])
 

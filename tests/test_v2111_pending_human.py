@@ -313,8 +313,20 @@ def main() -> int:
         assert_eq((b.model_calls(), len(b.pending())), (2, 1), "守护进程重启：不再调用模型，也不重复登记")
         b.tool("reply_task", message="人工回复", last_acked_message_id="a")
         assert_eq((b.pending(), b.hub.member["work_state"]), ([], "idle"), "人工处理后清除")
-        assert_eq(b.run(None, "--max-retries", "2")["event"], "resolved_by_human", "再启动：识别为已处理并继续")
-        assert_eq((b.acked(), b.model_calls(), b.pending()), ("a", 2, []), "推进游标、不调用模型、不重新登记")
+        assert_eq((b.acked(), b.model_calls(), b.pending()), ("a", 2, []), "确认的同时已推进游标、不调用模型、不重新登记")
+        b.say("c")
+        assert_eq(b.run(answer("c", "ok"), "--max-retries", "2")["event"], "codex_handled", "再启动：直接处理下一条，不再重放已处理的")
+        assert_eq((b.acked(), b.model_calls(), b.pending()), ("c", 3, []), "只为新消息调用一次模型")
+
+        # 交互工具只推进默认订阅的游标；runner 用别的订阅名时，仍靠 resolved 记录识别
+        b = Box(root, "s9-sub")
+        other = watch_task.state_file_path(b.state, ME, TASK, "other")
+        watch_task.ack_state(other, ME, TASK, "seed")
+        b.say("a")
+        b.run(None, "--max-retries", "1", "--subscription", "other", rc=3)
+        b.tool("reply_task", message="人工回复", last_acked_message_id="a")
+        assert_eq(b.run(None, "--max-retries", "1", "--subscription", "other")["event"], "resolved_by_human", "其他订阅名再启动：识别为已处理并继续")
+        assert_eq((watch_task.load_state(other, ME, TASK)["acked_after_id"], b.model_calls(), b.pending()), ("a", 1, []), "推进游标、不调用模型、不重新登记")
 
         b = Box(root, "s9b")
         b.hub.fail_post = True
@@ -336,9 +348,8 @@ def main() -> int:
         b.run(None, "--max-retries", "1", rc=3)
         assert_eq((len(b.pending()), b.pending()[0][0]), (100, "m101"), "部分确认后重启：已确认的不回来，其余保留")
         b.tool("set_my_task_state", last_acked_message_id="m200")
-        assert_eq(b.run(None, "--max-retries", "1")["event"], "resolved_by_human", "全部确认后重启：识别为已处理")
-        assert_eq((b.acked(), b.pending(), b.model_calls()), ("m200", [], 1), "推进游标，最早的不会重新登记，不再调用模型")
-        assert_eq(watch_task.load_pending_human(b.state, ME, TASK)["resolved"], [], "推进成功后才清掉已确认记录")
+        assert_eq((b.acked(), b.pending(), b.model_calls()), ("m200", [], 1), "全部确认：游标同时推进，最早的不会重新登记，不再调用模型")
+        assert_eq(watch_task.load_pending_human(b.state, ME, TASK)["resolved"], [], "游标已越过，不留下已确认记录")
 
         print("9d. 超过一页的待办")
         b = Box(root, "s9d")

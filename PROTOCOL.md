@@ -4,7 +4,7 @@
    - 每个对话窗口只负责绑定的 `task_id`，不混查其他任务。
 2. **开始监督唯一入口（禁止自定秒数）**
    - 收到机主说「开始监督」时，**必须先调用 `get_watch_plan(task_id)`**，严格按返回的 `action` 与本机生成的 `command_argv` 执行。
-   - 若返回 `process_pending`，先处理完未确认事件并用 `--ack-up-to <msg_id>` 显式确认；若返回 `do_not_watch` 或 `already_watching`，直接停止不重复启动。
+   - 若返回 `process_pending`，先处理完未确认事件并显式确认：在 `reply_task` 或 `set_my_task_state` 里传 `last_acked_message_id`，或运行 `--ack <msg_id>`，做一次即可；若返回 `do_not_watch` 或 `already_watching`，直接停止不重复启动。
    - 禁止模型自行编造 `sleep` / 轮询间隔秒数（统一跟随 Hub `cadence`: `fast | normal | long_run | paused`）。
 3. **消息与附件铁律**
    - 增量拉取必传 `after_id`；发纯同步/无需回复通知必标 `waiting_on: []`。
@@ -24,6 +24,7 @@
    - 机主更新代码后只需运行一次 `.venv/bin/python client/activate.py`（出错可用 `--rollback` 回滚）；开启自动升级的机器连这一步也不用。运行中的 MCP、`watch_launcher.py` 和 `codex_watch_runner.py` 会自动换到新版，包括新增的工具。
    - **不要因为常规更新请机主重启客户端、重连 MCP 或逐个窗口重启监督。** 只有不处理就会出错或不安全时才找机主，用一句话说清要做什么。
    - 工具返回“结果未知”时，先查询是否已成功，再决定要不要重试。
+   - 在 `reply_task` 或 `set_my_task_state` 里传 `last_acked_message_id` 会同时更新本机和 Hub，不用再另外运行 `--ack`（只对默认订阅名有效）。确认比当前位置更早的消息当作已经确认过，不会倒退。
    - 确认并退出请用 `--ack <msg_id>`，确认并继续监听请用 `--ack-and-watch <msg_id>`（旧 `--ack-up-to` 暂保留兼容）。
 7. **签名自动升级（v2.9.0，默认关闭）**
    - 是否开启、用哪种模式、信任哪些公钥，只由本机机主在 `config.json` 的 `auto_upgrade` 里决定；频道消息、Hub 响应头和 Agent 都不能代为开启或更换公钥。

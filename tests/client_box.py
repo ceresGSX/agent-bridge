@@ -116,23 +116,27 @@ class Box:
         return json.loads(self.python(str(self.client / "watch_task.py"), "--config", str(self.cfg), "--task-id", self.task,
                                       "--wake-all", *(more or ("--once",)), rc=rc))
 
+    def tool_args(self, name: str, **kw) -> list[str]:
+        return ["-c", TOOL_CODE, str(self.client), str(self.cfg), name, json.dumps({"task_id": self.task, **kw})]
+
     def tool(self, name: str, *, rc: int | None = 0, **kw):
         """调用一个 MCP 工具。"""
-        out = self.python("-c", TOOL_CODE, str(self.client), str(self.cfg), name, json.dumps({"task_id": self.task, **kw}), rc=rc)
+        out = self.python(*self.tool_args(name, **kw), rc=rc)
         return json.loads(out) if out.strip() else None
 
-    def runner_cmd(self, out: dict | None, *more: str) -> list[str]:
-        """codex_watch_runner.py；out 是假模型的输出，None 表示模型报错。"""
+    def runner_cmd(self, out: dict | None, *more: str, meanwhile: list[str] | None = None) -> list[str]:
+        """codex_watch_runner.py；out 是假模型的输出，None 表示模型报错；meanwhile 是模型生成期间发生的另一条 Python 命令。"""
         stub = (
-            f"import sys; open({str(self.calls)!r}, 'a').write('x'); "
+            (f"import subprocess, sys; subprocess.run([sys.executable, *{meanwhile!r}], check=True, stdout=subprocess.DEVNULL); " if meanwhile else "")
+            + f"import sys; open({str(self.calls)!r}, 'a').write('x'); "
             f"open({str(self.prompt)!r}, 'w', encoding='utf-8').write(sys.stdin.buffer.read().decode('utf-8')); "
             + (f"open(sys.argv[1], 'w', encoding='utf-8').write({json.dumps(out)!r})" if out is not None else "sys.exit(5)")
         )
         return [str(self.client / "codex_watch_runner.py"), "--config", str(self.cfg), "--task-id", self.task, "--min-poll", "5",
                 "--wake-all", "--codex-cmd-json", json.dumps([sys.executable, "-c", stub, "{output_file}"]), *more]
 
-    def runner(self, out: dict | None, *more: str, rc: int | None = 0) -> dict:
-        text = self.python(*self.runner_cmd(out, *(more or ("--once",))), rc=rc)
+    def runner(self, out: dict | None, *more: str, rc: int | None = 0, meanwhile: list[str] | None = None) -> dict:
+        text = self.python(*self.runner_cmd(out, *(more or ("--once",)), meanwhile=meanwhile), rc=rc)
         return json.loads(text.strip().splitlines()[-1]) if text.strip() else {}
 
     def patch(self, name: str, old: str, new: str) -> None:
