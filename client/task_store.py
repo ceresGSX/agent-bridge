@@ -22,7 +22,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import httpx
 
@@ -123,31 +123,102 @@ def _is_watch_until_expired(watch_until: str) -> bool:
         return False
 
 
-def read_live_lock(state_dir: Path, agent_id: str, task_id: str, sub: str = "default") -> dict[str, Any] | None:
-    """检查该 (agent_id, task_id) 是否已有存活的本地 watcher 进程。"""
-    lp = lock_file_path(state_dir, agent_id, task_id)
-    if not lp.is_file():
+_held_locks: dict[str, int] = {}  # 本进程持有的系统文件锁：路径 -> fd
+
+
+def _try_os_lock(path: Path) -> int | None:
+    """
+    取系统文件锁，拿不到返回 None。持有者被强杀时系统会立即释放，不用靠 PID 或时间猜测，
+    也就没有“两个进程同时清理同一把失效锁”的竞态。锁文件本身不删除：删了反而会出现两把锁。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
         return None
+
+
+def _os_unlock(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        with contextlib.suppress(OSError):
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    os.close(fd)
+
+
+def _read_legacy_lock(lp: Path) -> dict[str, Any] | None:
+    """旧锁文件写明的持有者；没有或已失效返回 None。只读，不清理。"""
     try:
         raw = lp.read_text(encoding="utf-8").strip()
-        if not raw:
-            # 刚 O_EXCL 创建、内容尚未刷盘的极短窗口（<2s）不误删
-            if time.time() - lp.stat().st_mtime < 2.0:
-                return {"pid": -1, "initializing": True}
-            lp.unlink(missing_ok=True)
-            return None
+        if not raw:  # 刚创建、内容还没写进去
+            return {"pid": -1, "initializing": True} if time.time() - lp.stat().st_mtime < 2.0 else None
         info = json.loads(raw)
         pid = int(info.get("pid") or 0)
-        if _is_watch_until_expired(str(info.get("watch_until") or "")):
-            lp.unlink(missing_ok=True)
-            return None
-        if pid == os.getpid() or is_pid_alive(pid):
-            return info
-        # 僵尸锁自动清理
-        lp.unlink(missing_ok=True)
-    except Exception:
-        pass
-    return None
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    if _is_watch_until_expired(str(info.get("watch_until") or "")):
+        return None
+    return info if pid == os.getpid() or is_pid_alive(pid) else None
+
+
+def _acquire_process_lock(legacy: Path, info: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
+    """
+    进程级防重锁。真正起作用的是系统文件锁 <旧锁名>.oslock。
+    过渡期同时写旧锁文件：v2.11.1 的进程只认它，也靠它显示持有者。等所有机器都换到新版后才能去掉。
+    """
+    os_path = legacy.with_name(legacy.name + ".oslock")
+    key = str(os_path)
+    mine = key in _held_locks
+    fd = _held_locks[key] if mine else _try_os_lock(os_path)
+    if fd is None:
+        return False, _read_legacy_lock(legacy)
+    current = _read_legacy_lock(legacy)
+    # 新版写的锁（os_lock）既然系统锁在我们手里，它就一定已经失效，PID 活着只是被别的程序复用
+    if current and not current.get("os_lock") and current.get("pid") != os.getpid():
+        if not mine:
+            _os_unlock(fd)
+        return False, current
+    _held_locks[key] = fd
+    legacy.unlink(missing_ok=True)
+    try:
+        out = os.open(str(legacy), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:  # 旧版进程恰好在这一刻抢先
+        _release_process_lock(legacy)
+        return False, _read_legacy_lock(legacy)
+    try:
+        os.write(out, json.dumps({**info, "os_lock": True}, ensure_ascii=False, indent=2).encode("utf-8"))
+    finally:
+        os.close(out)
+    return True, info
+
+
+def _release_process_lock(legacy: Path, owner: tuple[str, str] | None = None) -> None:
+    """owner 是 (字段名, 值)：旧锁文件确实是自己写的才删除。"""
+    if owner:
+        with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+            info = json.loads(legacy.read_text(encoding="utf-8"))
+            if info.get(owner[0]) == owner[1] or int(info.get("pid") or 0) == os.getpid():
+                legacy.unlink(missing_ok=True)
+    fd = _held_locks.pop(str(legacy.with_name(legacy.name + ".oslock")), None)
+    if fd is not None:
+        _os_unlock(fd)
+
+
+def read_live_lock(state_dir: Path, agent_id: str, task_id: str, sub: str = "default") -> dict[str, Any] | None:
+    """检查该 (agent_id, task_id) 是否已有存活的本地 watcher 进程。"""
+    return _read_legacy_lock(lock_file_path(state_dir, agent_id, task_id))
 
 
 def acquire_task_lock(
@@ -159,12 +230,7 @@ def acquire_task_lock(
     watch_until: str,
     poll_sec: int,
 ) -> tuple[bool, dict[str, Any] | None]:
-    existing = read_live_lock(state_dir, agent_id, task_id)
-    if existing and int(existing.get("pid") or 0) != os.getpid():
-        return False, existing
-    lp = lock_file_path(state_dir, agent_id, task_id)
-    lp.parent.mkdir(parents=True, exist_ok=True)
-    info = {
+    return _acquire_process_lock(lock_file_path(state_dir, agent_id, task_id), {
         "pid": os.getpid(),
         "agent_id": agent_id,
         "task_id": task_id,
@@ -173,75 +239,55 @@ def acquire_task_lock(
         "started_at": now_utc_iso(),
         "watch_until": watch_until,
         "poll_sec": poll_sec,
-    }
-    payload = json.dumps(info, ensure_ascii=False, indent=2).encode("utf-8")
-    # 使用 O_CREAT | O_EXCL 原子抢锁，避免并发启动竞态
-    for attempt in range(2):
-        try:
-            fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            try:
-                os.write(fd, payload)
-            finally:
-                os.close(fd)
-            return True, info
-        except FileExistsError:
-            cur = read_live_lock(state_dir, agent_id, task_id)
-            if cur and int(cur.get("pid") or 0) != os.getpid():
-                return False, cur
-            # 本进程重入或刚清理完僵尸锁，重试一次
-            lp.unlink(missing_ok=True)
-    return False, read_live_lock(state_dir, agent_id, task_id)
+    })
 
 
 def release_task_lock(state_dir: Path, agent_id: str, task_id: str, sub: str, watcher_id: str) -> None:
-    lp = lock_file_path(state_dir, agent_id, task_id)
-    if not lp.is_file():
-        return
-    try:
-        info = json.loads(lp.read_text(encoding="utf-8"))
-        if info.get("watcher_id") == watcher_id or int(info.get("pid") or 0) == os.getpid():
-            lp.unlink(missing_ok=True)
-    except Exception:
-        pass
+    _release_process_lock(lock_file_path(state_dir, agent_id, task_id), ("watcher_id", watcher_id))
 
 
 def acquire_runner_lock(state_dir: Path, agent_id: str, task_id: str, runner_id: str) -> tuple[bool, dict | None]:
-    lp = runner_lock_path(state_dir, agent_id, task_id)
-    lp.parent.mkdir(parents=True, exist_ok=True)
-    for _ in range(2):
-        try:
-            fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            info = {"pid": os.getpid(), "agent_id": agent_id, "task_id": task_id, "runner_id": runner_id}
-            try:
-                os.write(fd, json.dumps(info, ensure_ascii=False).encode("utf-8"))
-            finally:
-                os.close(fd)
-            return True, info
-        except FileExistsError:
-            try:
-                raw = lp.read_text(encoding="utf-8").strip()
-                if not raw and time.time() - lp.stat().st_mtime < 2.0:
-                    return False, {"pid": -1, "initializing": True}
-                cur = json.loads(raw) if raw else {}
-                pid = int(cur.get("pid") or 0)
-                if pid > 0 and (pid == os.getpid() or is_pid_alive(pid)):
-                    return False, cur
-                lp.unlink(missing_ok=True)
-            except Exception:
-                lp.unlink(missing_ok=True)
-    return False, None
+    return _acquire_process_lock(runner_lock_path(state_dir, agent_id, task_id), {
+        "pid": os.getpid(), "agent_id": agent_id, "task_id": task_id, "runner_id": runner_id,
+    })
 
 
 def release_runner_lock(state_dir: Path, agent_id: str, task_id: str, runner_id: str) -> None:
-    lp = runner_lock_path(state_dir, agent_id, task_id)
-    if not lp.is_file():
-        return
+    _release_process_lock(runner_lock_path(state_dir, agent_id, task_id), ("runner_id", runner_id))
+
+
+@contextlib.contextmanager
+def _state_lock(task_dir: Path, task_id: str, timeout: float = 5.0) -> Iterator[None]:
+    """
+    读改写本任务的游标或待办清单时持有，只有毫秒级；不可重入，持锁时不要访问网络。
+    过渡期同时占用 v2.11.1 的 pending_human.lock，防止新旧进程同时改待办清单。
+    """
+    deadline = time.monotonic() + timeout
+    os_path = task_dir / f"{_safe(task_id)}.state.oslock"
+    while (fd := _try_os_lock(os_path)) is None:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"无法取得任务状态锁：{os_path}")
+        time.sleep(0.02)
+    legacy = task_dir / f"{_safe(task_id)}.pending_human.lock"
     try:
-        cur = json.loads(lp.read_text(encoding="utf-8"))
-        if cur.get("runner_id") == runner_id or int(cur.get("pid") or 0) == os.getpid():
-            lp.unlink(missing_ok=True)
-    except Exception:
-        pass
+        while True:
+            try:
+                os.close(os.open(str(legacy), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+                break
+            except (FileExistsError, PermissionError):  # Windows 上正在删除的文件会报 PermissionError
+                with contextlib.suppress(OSError):
+                    if time.time() - legacy.stat().st_mtime > 30:  # 持锁只有毫秒级，超过 30 秒必是崩溃残留
+                        legacy.unlink(missing_ok=True)
+                        continue
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"无法取得任务状态锁：{legacy}")
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            legacy.unlink(missing_ok=True)
+    finally:
+        _os_unlock(fd)
 
 
 # ---------------------------------------------------------------------------
@@ -404,31 +450,6 @@ def ack_state(
 LEGACY_DRAFT = "legacy_draft"
 
 
-@contextlib.contextmanager
-def _pending_human_lock(state_dir: Path, agent_id: str, task_id: str, timeout: float = 5.0):
-    lp = _task_file(state_dir, agent_id, task_id, "pending_human.lock")
-    lp.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            os.close(os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-            break
-        except (FileExistsError, PermissionError):  # Windows 上正在删除的文件会报 PermissionError
-            try:
-                if time.time() - lp.stat().st_mtime > 30:  # 持锁只有毫秒级，超过 30 秒必是崩溃残留
-                    lp.unlink(missing_ok=True)
-                    continue
-            except OSError:
-                pass
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"无法取得待办清单锁：{lp}")
-            time.sleep(0.05)
-    try:
-        yield
-    finally:
-        lp.unlink(missing_ok=True)
-
-
 def load_pending_human(state_dir: Path, agent_id: str, task_id: str) -> dict[str, Any]:
     """读取待办清单。文件损坏时抛错，不当作“没有待办”。"""
     p = pending_human_path(state_dir, agent_id, task_id)
@@ -454,7 +475,7 @@ def add_pending_human(
     state_dir: Path, agent_id: str, task_id: str, msgs: list[dict[str, Any]], reason: str, detail: str = "", draft_path: str = ""
 ) -> int:
     """登记待办，按消息 ID 去重；人工已确认过的不再加回。返回当前待办条数。"""
-    with _pending_human_lock(state_dir, agent_id, task_id):
+    with _state_lock(state_dir / _safe(agent_id), task_id):
         data = load_pending_human(state_dir, agent_id, task_id)
         known = {it.get("message_id"): it for it in data["items"]}
         for m in msgs:
@@ -483,7 +504,7 @@ def settle_acked_pending_human(state_dir: Path, agent_id: str, task_id: str, msg
     if not pending_human_path(state_dir, agent_id, task_id).is_file():
         return
     ids = set(msg_ids)
-    with _pending_human_lock(state_dir, agent_id, task_id):
+    with _state_lock(state_dir / _safe(agent_id), task_id):
         data = load_pending_human(state_dir, agent_id, task_id)
         for it in data["items"]:
             if it.get("message_id") in ids:
@@ -496,7 +517,7 @@ def drop_answered_pending_human(state_dir: Path, agent_id: str, task_id: str, ms
     """runner 自己已对这些消息发帖成功（例如上次重试耗尽、这次成功），撤掉对应待办。"""
     if not pending_human_path(state_dir, agent_id, task_id).is_file():
         return
-    with _pending_human_lock(state_dir, agent_id, task_id):
+    with _state_lock(state_dir / _safe(agent_id), task_id):
         data = load_pending_human(state_dir, agent_id, task_id)
         keep = [it for it in data["items"] if it.get("message_id") not in msg_ids]
         if len(keep) != len(data["items"]):
@@ -513,7 +534,7 @@ def import_legacy_drafts(state_dir: Path, agent_id: str, task_id: str) -> None:
         drafts = json.loads(drafts_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
-    with _pending_human_lock(state_dir, agent_id, task_id):
+    with _state_lock(state_dir / _safe(agent_id), task_id):
         data = load_pending_human(state_dir, agent_id, task_id)
         if data.get("legacy_imported"):
             return
@@ -550,7 +571,7 @@ def resolve_pending_human(hub: HubClient, state_dir: Path, agent_id: str, task_i
         if ack_id in order:
             done |= set(order[: order.index(ack_id) + 1])
         break  # 清单按时间排列：ack_id 不在最早一条之后，就不会在更晚的之后
-    with _pending_human_lock(state_dir, agent_id, task_id):
+    with _state_lock(state_dir / _safe(agent_id), task_id):
         data = load_pending_human(state_dir, agent_id, task_id)
         cleared = [it for it in data["items"] if it.get("message_id") in done]
         if cleared:
@@ -562,7 +583,7 @@ def resolve_pending_human(hub: HubClient, state_dir: Path, agent_id: str, task_i
 
 def forget_pending_human_report(state_dir: Path, agent_id: str, task_id: str) -> None:
     """本机刚手动改过 work_state：下次 sync 时重新核对 Hub 上的状态。"""
-    with _pending_human_lock(state_dir, agent_id, task_id):
+    with _state_lock(state_dir / _safe(agent_id), task_id):
         data = load_pending_human(state_dir, agent_id, task_id)
         if data["hub"].get("key"):
             data["hub"]["key"] = ""
@@ -607,7 +628,7 @@ def sync_pending_human(hub: HubClient, state_dir: Path, agent_id: str, task_id: 
                 task_id, work_state="idle", note=str(rep.get("prev_note") or "") if note == rep["note"] else None
             )
         new = {}
-    with _pending_human_lock(state_dir, agent_id, task_id):
+    with _state_lock(state_dir / _safe(agent_id), task_id):
         data = load_pending_human(state_dir, agent_id, task_id)
         data["hub"] = new
         _save_pending_human(state_dir, agent_id, task_id, data)
