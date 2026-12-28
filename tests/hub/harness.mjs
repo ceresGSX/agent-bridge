@@ -5,14 +5,20 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 
 const SCHEMA = fs.readFileSync(new URL('../../hub/schema.sql', import.meta.url), 'utf8');
 export const DEFAULT_SOURCE = new URL('../../hub/src/index.js', import.meta.url);
 
-/** Worker 是 ESM，但 hub/package.json 没有声明 type:module，所以从内容加载。 */
+/** 优先以真实文件 URL 导入（支持 ES Modules 相对路径）；临时目录中的旧单文件回退 data URL。 */
 export async function loadWorker(source = DEFAULT_SOURCE) {
-  const code = fs.readFileSync(source);
-  return (await import('data:text/javascript;base64,' + code.toString('base64'))).default;
+  const url = source instanceof URL ? source : pathToFileURL(String(source));
+  try {
+    return (await import(url.href)).default;
+  } catch {
+    const code = fs.readFileSync(source);
+    return (await import('data:text/javascript;base64,' + code.toString('base64'))).default;
+  }
 }
 
 const isWrite = (sql) => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(sql) && !/INTO agents\b/i.test(sql);
