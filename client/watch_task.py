@@ -486,14 +486,13 @@ def load_pending_human(state_dir: Path, agent_id: str, task_id: str) -> dict[str
         if not isinstance(data, dict) or not isinstance(data.get("items"), list):
             raise ValueError(f"待办清单格式错误：{p}")
     data.setdefault("items", [])
-    data.setdefault("resolved", [])  # 人工已确认过的消息，防止崩溃重放时又加回来
+    data.setdefault("resolved", [])  # 人工已确认、但 runner 还没推进游标的消息；推进成功才移除，不能按条数裁剪
     data.setdefault("hub", {})  # 上次向 Hub 上报的内容，用于补报和恢复
     return data
 
 
 def _save_pending_human(state_dir: Path, agent_id: str, task_id: str, data: dict[str, Any]) -> None:
     p = pending_human_path(state_dir, agent_id, task_id)
-    data["resolved"] = data["resolved"][-200:]
     tmp = p.with_suffix(f".tmp.{uuid.uuid4().hex[:6]}")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, p)
@@ -525,6 +524,20 @@ def add_pending_human(
                 data["items"].append(item)
         _save_pending_human(state_dir, agent_id, task_id, data)
         return len(data["items"])
+
+
+def settle_acked_pending_human(state_dir: Path, agent_id: str, task_id: str, msg_ids: list[str]) -> None:
+    """游标已推进过这些消息，不会再重放：待办标为 acked（之后确认时不必再记入 resolved），并移除对应的已确认记录。"""
+    if not pending_human_path(state_dir, agent_id, task_id).is_file():
+        return
+    ids = set(msg_ids)
+    with _pending_human_lock(state_dir, agent_id, task_id):
+        data = load_pending_human(state_dir, agent_id, task_id)
+        for it in data["items"]:
+            if it.get("message_id") in ids:
+                it["acked"] = True
+        data["resolved"] = [mid for mid in data["resolved"] if mid not in ids]
+        _save_pending_human(state_dir, agent_id, task_id, data)
 
 
 def drop_answered_pending_human(state_dir: Path, agent_id: str, task_id: str, msg_ids: list[str]) -> None:
@@ -559,7 +572,7 @@ def import_legacy_drafts(state_dir: Path, agent_id: str, task_id: str) -> None:
             if mid and mid not in seen:
                 seen.add(mid)
                 old.append({"message_id": mid, "sender": "", "created_at": "", "reason": LEGACY_DRAFT, "detail": "",
-                            "draft_path": str(drafts_path), "recorded_at": str(d.get("created_at") or "")})
+                            "draft_path": str(drafts_path), "acked": True, "recorded_at": str(d.get("created_at") or "")})
         data["items"] = old + data["items"]
         data["legacy_imported"] = True
         _save_pending_human(state_dir, agent_id, task_id, data)
@@ -587,10 +600,10 @@ def resolve_pending_human(hub: HubClient, state_dir: Path, agent_id: str, task_i
         break  # 清单按时间排列：ack_id 不在最早一条之后，就不会在更晚的之后
     with _pending_human_lock(state_dir, agent_id, task_id):
         data = load_pending_human(state_dir, agent_id, task_id)
-        cleared = [it["message_id"] for it in data["items"] if it.get("message_id") in done]
+        cleared = [it for it in data["items"] if it.get("message_id") in done]
         if cleared:
             data["items"] = [it for it in data["items"] if it.get("message_id") not in done]
-            data["resolved"].extend(cleared)
+            data["resolved"].extend(it["message_id"] for it in cleared if not it.get("acked"))
             _save_pending_human(state_dir, agent_id, task_id, data)
         return len(data["items"])
 
@@ -631,7 +644,7 @@ def sync_pending_human(hub: HubClient, state_dir: Path, agent_id: str, task_id: 
         if state == "waiting_human" and not ours:
             new = {"key": key}  # 人工已标成待人工处理，保留其备注
         else:
-            text = f"被点名未自动回复，待人工处理 {len(items)} 条"
+            text = f"待人工处理 {len(items)} 条"
             res = hub.set_my_task_state(task_id, work_state="waiting_human", note=text)
             at = str(((res or {}).get("member_state") or {}).get("work_updated_at") or "")
             new = {"key": key, "note": text, "at": at,

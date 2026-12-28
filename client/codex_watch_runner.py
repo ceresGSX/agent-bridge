@@ -593,6 +593,7 @@ def main() -> int:
                     if batch_ids and all(mid in resolved for mid in batch_ids):
                         # 整批都已由人工确认处理：直接推进游标继续监听，不再调用模型
                         _ack_explicit(client_dir, cfg_path, args.task_id, args.subscription, state_dir, batch_key)
+                        watch_task.settle_acked_pending_human(state_dir, agent_id, args.task_id, batch_ids)
                         batch_failures.pop(batch_key, None)
                         _save_retry_counts(state_dir, agent_id, args.task_id, batch_failures)
                         print(json.dumps({"ok": True, "event": "resolved_by_human", "task_id": args.task_id, "batch_key": batch_key}, ensure_ascii=False))
@@ -734,6 +735,7 @@ def main() -> int:
                     state_dir=state_dir,
                     ack_id=ack_id,
                 )
+                watch_task.settle_acked_pending_human(state_dir, agent_id, args.task_id, [str(m.get("id")) for m in handled])
                 inflight_path.unlink(missing_ok=True)
                 if batch_key in batch_failures:
                     batch_failures.pop(batch_key, None)
@@ -750,8 +752,7 @@ def main() -> int:
                     "pending_human_added": len(pending_msgs),
                     "ack_result": ack_res,
                 }
-                if args.once:
-                    _sync_pending_human(hub, state_dir, args.task_id)
+                _sync_pending_human(hub, state_dir, args.task_id)
                 print(json.dumps(summary, ensure_ascii=False))
                 if args.once:
                     return 0

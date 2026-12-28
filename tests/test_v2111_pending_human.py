@@ -66,7 +66,8 @@ class Hub:
                 if after and after not in ids:
                     return self.send(404, {"error": "after_id message not found in this task"})
                 rest = hub.msgs[ids.index(after) + 1:] if after else hub.msgs
-                self.send(200, {"task": {"id": TASK}, "messages": rest, "has_more": False, "next_after_id": rest[-1]["id"] if rest else after})
+                page = rest[: int((parse_qs(u.query).get("limit") or ["30"])[0])]
+                self.send(200, {"task": {"id": TASK}, "messages": page, "has_more": len(rest) > len(page), "next_after_id": page[-1]["id"] if page else after})
 
             def do_POST(self):
                 b = self.body()
@@ -153,7 +154,7 @@ def answer(ack: str, reply: str = "", **over) -> dict:
 
 
 def main() -> int:
-    note = "被点名未自动回复，待人工处理 {} 条".format
+    note = "待人工处理 {} 条".format
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
 
@@ -322,6 +323,34 @@ def main() -> int:
         b.hub.fail_post = False
         b.run(answer("a", "ok"))
         assert_eq((b.pending(), b.hub.member["work_state"]), ([], "idle"), "之后自动发帖成功：撤掉该待办")
+
+        print("9c. 超大批次重试耗尽（跨页，201 条）")
+        b = Box(root, "s9c")
+        for i in range(201):
+            b.say(f"m{i}")
+        b.run(None, "--max-retries", "1", rc=3)
+        assert_eq(len(b.pending()), 201, "整批登记")
+        b.tool("set_my_task_state", last_acked_message_id="m100")
+        b.run(None, "--max-retries", "1", rc=3)
+        assert_eq((len(b.pending()), b.pending()[0][0]), (100, "m101"), "部分确认后重启：已确认的不回来，其余保留")
+        b.tool("set_my_task_state", last_acked_message_id="m200")
+        assert_eq(b.run(None, "--max-retries", "1")["event"], "resolved_by_human", "全部确认后重启：识别为已处理")
+        assert_eq((b.acked(), b.pending(), b.model_calls()), ("m200", [], 1), "推进游标，最早的不会重新登记，不再调用模型")
+        assert_eq(watch_task.load_pending_human(b.state, ME, TASK)["resolved"], [], "推进成功后才清掉已确认记录")
+
+        print("9d. 超过一页的待办")
+        b = Box(root, "s9d")
+        for i in range(25):
+            b.say(f"m{i}")
+        b.run(answer("m24"))
+        view = b.tool("get_watch_plan")["pending_human"]
+        assert_eq(([i["message_id"] for i in view["items"]], view["count"], view["not_shown"]), ([f"m{i}" for i in range(20)], 25, 5), "从最早的开始显示，并标明未显示条数")
+        res = b.tool("set_my_task_state", last_acked_message_id=view["items"][0]["message_id"])
+        assert_eq(len(b.pending()), 24, "确认所见最早一条：只清这一条")
+        assert_true("（m1, " in res["_pending_human"], "剩余提醒同样从最早的列起")
+        b.tool("set_my_task_state", last_acked_message_id="m19")
+        assert_eq([i["message_id"] for i in b.tool("get_watch_plan")["pending_human"]["items"]], [f"m{i}" for i in range(20, 25)], "处理完一页再取下一页")
+        assert_eq(watch_task.load_pending_human(b.state, ME, TASK)["resolved"], [], "已推进过游标的不占用已确认记录")
 
         print("10. 旧版草稿")
         b = Box(root, "s10")

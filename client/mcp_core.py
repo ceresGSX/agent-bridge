@@ -414,12 +414,15 @@ def _pending_human_view(state_dir: Path, agent_id: str, task_id: str, watch_task
         return {"count": -1, "error": f"待办清单读取失败，请人工检查：{exc}"}
     if not items:
         return None
+    shown = items[:20]  # 清除是“该条及更早”，所以从最早的开始显示，避免连带清掉没看到的
+    more = f"以下只显示最早的 {len(shown)} 条，另有 {len(items) - len(shown)} 条更晚的未显示，处理完这一页再取。" if len(items) > len(shown) else ""
     return {
         "count": len(items),
-        "items": items[-20:],
+        "not_shown": len(items) - len(shown),
+        "items": shown,
         "notice": (
-            f"有 {len(items)} 条点名本节点的消息只标了已读、没有真正回复。请先告诉机主并逐条处理；处理完（包括确认无需回复）后，"
-            "在 reply_task 或 set_my_task_state 里显式传 last_acked_message_id=<已处理到的消息 ID>，才会清除该条及更早的待办。"
+            f"有 {len(items)} 条消息只标了已读、仍待人工处理。{more}请先告诉机主，并从最早的开始按顺序处理；处理完（包括确认无需回复）后，"
+            "在 reply_task 或 set_my_task_state 里显式传 last_acked_message_id=<已按顺序处理到的消息 ID>，会清除该条及更早的全部待办。"
         ),
     }
 
@@ -440,9 +443,9 @@ def _settle_pending_human(
             watch_task_mod.forget_pending_human_report(state_dir, hub.agent_id, task_id)
         left = watch_task_mod.load_pending_human(state_dir, hub.agent_id, task_id)["items"]
         if left:
-            ids = ", ".join(str(it.get("message_id")) for it in left[-10:])
+            ids = ", ".join(str(it.get("message_id")) for it in left[:10]) + (" 等，最早的在前" if len(left) > 10 else "")
             res = {**res, "_pending_human": (
-                f"本任务还有 {len(left)} 条被点名未回复的待办（{ids}）。已处理的请显式传 last_acked_message_id 清除，仅发帖或设 idle 不会清除。"
+                f"本任务还有 {len(left)} 条待人工处理的消息（{ids}）。已处理的请显式传 last_acked_message_id 清除，仅发帖或设 idle 不会清除。"
             )}
         watch_task_mod.sync_pending_human(hub, state_dir, hub.agent_id, task_id)
     except Exception as exc:
