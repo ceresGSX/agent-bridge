@@ -23,6 +23,8 @@ import json, sys
 from pathlib import Path
 client, cfg, name, kw = Path(sys.argv[1]), sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
 sys.path.insert(0, str(client))
+import runtime_versions
+sys.path.insert(0, str(runtime_versions.resolve_code_dir(client)[1]))  # 与 mcp_server 一样，用当前激活的版本
 import hub_api, mcp_core, watch_task
 hub = hub_api.HubClient(hub_api.load_config(cfg), client_dir=client)
 print(json.dumps(mcp_core.dispatch_tool(name, hub, client, cfg, hub_api, watch_task, **kw)))
@@ -112,8 +114,8 @@ class Box:
         return out
 
     def watch(self, *more: str, rc: int = 0) -> dict:
-        """watch_task.py：默认只轮询一次。"""
-        return json.loads(self.python(str(self.client / "watch_task.py"), "--config", str(self.cfg), "--task-id", self.task,
+        """经 watch_launcher.py 运行当前激活版本的 watch_task.py：默认只轮询一次。"""
+        return json.loads(self.python(str(self.client / "watch_launcher.py"), "--config", str(self.cfg), "--task-id", self.task,
                                       "--wake-all", *(more or ("--once",)), rc=rc))
 
     def tool_args(self, name: str, **kw) -> list[str]:
@@ -138,6 +140,14 @@ class Box:
     def runner(self, out: dict | None, *more: str, rc: int | None = 0, meanwhile: list[str] | None = None) -> dict:
         text = self.python(*self.runner_cmd(out, *(more or ("--once",)), meanwhile=meanwhile), rc=rc)
         return json.loads(text.strip().splitlines()[-1]) if text.strip() else {}
+
+    def activate(self, src: Path) -> None:
+        """照机主的做法换版：替换 client/ 里的代码，再运行 activate.py。"""
+        install(self.client, src)
+        self.python(str(self.client / "activate.py"), "--force")
+
+    def rollback(self) -> None:
+        self.python(str(self.client / "activate.py"), "--rollback")
 
     def patch(self, name: str, old: str, new: str) -> None:
         """改这台从机上的源码，用来注入崩溃或缩短等待。old 必须恰好出现一次。"""
