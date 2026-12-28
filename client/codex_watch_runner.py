@@ -21,7 +21,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -40,13 +39,13 @@ if str(CLIENT_DIR) not in sys.path:
 import hub_api  # noqa: E402
 import mcp_core  # noqa: E402
 import runtime_versions  # noqa: E402
+import task_store  # noqa: E402
 
 # 本文件从快照里运行时，外壳模块在 client/ 根目录；排在最后，不遮挡同版本模块
 if CLIENT_DIR.parent.name == "versions" and str(CLIENT_DIR.parent.parent) not in sys.path:
     sys.path.append(str(CLIENT_DIR.parent.parent))
 
 import watch_launcher  # noqa: E402
-import watch_task  # noqa: E402
 
 SCHEMA_FILENAME = "codex_watch_schema.json"
 MAX_BATCH_RETRIES = 3
@@ -100,79 +99,6 @@ def _find_codex_binary(explicit: str = "") -> str:
         if Path(cand).is_file():
             return cand
     return "codex"
-
-
-def _runner_lock_path(state_dir: Path, agent_id: str, task_id: str) -> Path:
-    safe_agent = re.sub(r"[^A-Za-z0-9_.-]", "_", agent_id)
-    safe_task = re.sub(r"[^A-Za-z0-9_.-]", "_", task_id)
-    return state_dir / safe_agent / f"{safe_task}.codex_runner.lock"
-
-
-def _acquire_runner_lock(state_dir: Path, agent_id: str, task_id: str, runner_id: str) -> tuple[bool, dict | None]:
-    lp = _runner_lock_path(state_dir, agent_id, task_id)
-    lp.parent.mkdir(parents=True, exist_ok=True)
-    for _ in range(2):
-        try:
-            fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            info = {"pid": os.getpid(), "agent_id": agent_id, "task_id": task_id, "runner_id": runner_id}
-            try:
-                os.write(fd, json.dumps(info, ensure_ascii=False).encode("utf-8"))
-            finally:
-                os.close(fd)
-            return True, info
-        except FileExistsError:
-            try:
-                raw = lp.read_text(encoding="utf-8").strip()
-                if not raw and time.time() - lp.stat().st_mtime < 2.0:
-                    return False, {"pid": -1, "initializing": True}
-                cur = json.loads(raw) if raw else {}
-                pid = int(cur.get("pid") or 0)
-                if pid > 0 and (pid == os.getpid() or watch_task.is_pid_alive(pid)):
-                    return False, cur
-                lp.unlink(missing_ok=True)
-            except Exception:
-                lp.unlink(missing_ok=True)
-    return False, None
-
-
-def _release_runner_lock(state_dir: Path, agent_id: str, task_id: str, runner_id: str) -> None:
-    lp = _runner_lock_path(state_dir, agent_id, task_id)
-    if not lp.is_file():
-        return
-    try:
-        cur = json.loads(lp.read_text(encoding="utf-8"))
-        if cur.get("runner_id") == runner_id or int(cur.get("pid") or 0) == os.getpid():
-            lp.unlink(missing_ok=True)
-    except Exception:
-        pass
-
-
-def _draft_file_path(state_dir: Path, agent_id: str, task_id: str, suffix: str) -> Path:
-    safe_agent = re.sub(r"[^A-Za-z0-9_.-]", "_", agent_id)
-    safe_task = re.sub(r"[^A-Za-z0-9_.-]", "_", task_id)
-    return state_dir / safe_agent / f"{safe_task}.{suffix}.json"
-
-
-def _save_pending_draft(state_dir: Path, agent_id: str, task_id: str, draft: dict[str, Any]) -> Path:
-    p = _draft_file_path(state_dir, agent_id, task_id, "pending_drafts")
-    p.parent.mkdir(parents=True, exist_ok=True)
-    draft = {**draft, "tracked": True}  # 已登记待办；没有此标记的是旧版草稿
-    items: list[dict[str, Any]] = []
-    if p.is_file():
-        try:
-            loaded = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(loaded, list):
-                items = loaded
-        except Exception:
-            pass
-    # 崩溃重跑同一批时覆盖旧草稿，不重复追加
-    items = [d for d in items if not (isinstance(d, dict) and d.get("tracked") and d.get("ack_up_to") == draft["ack_up_to"])]
-    items.append(draft)
-    items = items[-50:]
-    tmp = p.with_suffix(f".tmp.{uuid.uuid4().hex[:6]}")
-    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, p)
-    return p
 
 
 def _build_codex_prompt(
@@ -231,7 +157,7 @@ def _build_codex_prompt(
 def _record_exhausted(state_dir: Path, agent_id: str, task_id: str, msgs: list[dict[str, Any]], detail: str) -> None:
     """重试耗尽：整批都没有处理，全部登记待办。登记失败也不影响按退出码 3 停止。"""
     try:
-        watch_task.add_pending_human(state_dir, agent_id, task_id, msgs, "retry_exhausted", detail)
+        task_store.add_pending_human(state_dir, agent_id, task_id, msgs, "retry_exhausted", detail)
     except Exception as exc:
         print(f"[codex_watch_runner] pending_human 登记失败: {exc}", file=sys.stderr)
 
@@ -239,8 +165,8 @@ def _record_exhausted(state_dir: Path, agent_id: str, task_id: str, msgs: list[d
 def _sync_pending_human(hub: Any, state_dir: Path, task_id: str) -> None:
     """上报失败不阻断主流程，下一轮循环开头会补报。"""
     try:
-        watch_task.import_legacy_drafts(state_dir, hub.agent_id, task_id)
-        watch_task.sync_pending_human(hub, state_dir, hub.agent_id, task_id)
+        task_store.import_legacy_drafts(state_dir, hub.agent_id, task_id)
+        task_store.sync_pending_human(hub, state_dir, hub.agent_id, task_id)
     except Exception as exc:
         print(f"[codex_watch_runner] 待办状态上报失败，下一轮补报: {exc}", file=sys.stderr)
 
@@ -249,29 +175,6 @@ def _deterministic_client_msg_id(agent_id: str, task_id: str, batch_anchor_id: s
     """幂等键仅由 (agent_id, task_id, batch_anchor_id) 决定，不含正文哈希，崩溃重跑绝不重复发帖。"""
     h = hashlib.sha256(f"{agent_id}|{task_id}|{batch_anchor_id}".encode("utf-8")).hexdigest()[:16]
     return f"{agent_id}-codex-{batch_anchor_id}-{h}"
-
-
-def _load_retry_counts(state_dir: Path, agent_id: str, task_id: str) -> dict[str, int]:
-    p = _draft_file_path(state_dir, agent_id, task_id, "codex_retries")
-    if not p.is_file():
-        return {}
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return {str(k): int(v) for k, v in data.items()}
-    except Exception:
-        pass
-    return {}
-
-
-def _save_retry_counts(state_dir: Path, agent_id: str, task_id: str, counts: dict[str, int]) -> None:
-    p = _draft_file_path(state_dir, agent_id, task_id, "codex_retries")
-    p.parent.mkdir(parents=True, exist_ok=True)
-    # 仅保留最近 50 个批次键，避免无限增长
-    trimmed = dict(list(counts.items())[-50:])
-    tmp = p.with_suffix(f".tmp.{uuid.uuid4().hex[:6]}")
-    tmp.write_text(json.dumps(trimmed, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, p)
 
 
 def _auth_error_status(watch_output: str) -> int:
@@ -447,7 +350,7 @@ def main() -> int:
     agent_id = str(init_cfg["agent_id"])
     runner_id = f"{agent_id}-codex-runner-{os.getpid()}-{uuid.uuid4().hex[:6]}"
 
-    ok_lock, existing_lock = _acquire_runner_lock(state_dir, agent_id, args.task_id, runner_id)
+    ok_lock, existing_lock = task_store.acquire_runner_lock(state_dir, agent_id, args.task_id, runner_id)
     if not ok_lock:
         print(
             json.dumps(
@@ -486,7 +389,7 @@ def main() -> int:
         _stop_when_parent_dies(outer_pid)
     started_version = runtime_versions.resolve_code_dir(client_dir)[0]
 
-    batch_failures = _load_retry_counts(state_dir, agent_id, args.task_id)
+    batch_failures = task_store.load_retry_counts(state_dir, agent_id, args.task_id)
     max_retries = max(1, int(args.max_retries))
     auth_failures = 0
 
@@ -629,13 +532,13 @@ def main() -> int:
 
                 # 若持久化计数显示该批次此前已达失败上限（例如 launchd 重启 runner），直接拦截退出，绝不再烧额度
                 if batch_key and batch_failures.get(batch_key, 0) >= max_retries:
-                    resolved = watch_task.load_pending_human(state_dir, agent_id, args.task_id)["resolved"]
+                    resolved = task_store.load_pending_human(state_dir, agent_id, args.task_id)["resolved"]
                     if batch_ids and all(mid in resolved for mid in batch_ids):
                         # 整批都已由人工确认处理：直接推进游标继续监听，不再调用模型
                         _ack_explicit(client_dir, cfg_path, args.task_id, args.subscription, state_dir, batch_key)
-                        watch_task.settle_acked_pending_human(state_dir, agent_id, args.task_id, batch_ids)
+                        task_store.settle_acked_pending_human(state_dir, agent_id, args.task_id, batch_ids)
                         batch_failures.pop(batch_key, None)
-                        _save_retry_counts(state_dir, agent_id, args.task_id, batch_failures)
+                        task_store.save_retry_counts(state_dir, agent_id, args.task_id, batch_failures)
                         print(json.dumps({"ok": True, "event": "resolved_by_human", "task_id": args.task_id, "batch_key": batch_key}, ensure_ascii=False))
                         if args.once:
                             return 0
@@ -658,7 +561,7 @@ def main() -> int:
                     return 3
 
                 # 发帖前若已有上次崩溃落盘的同批次合法草稿，先重新校验 ack_up_to 有效才复用，无效直接清理
-                inflight_path = _draft_file_path(state_dir, agent_id, args.task_id, "inflight_reply")
+                inflight_path = task_store.draft_file_path(state_dir, agent_id, args.task_id, "inflight_reply")
                 result: dict[str, Any] | None = None
                 if inflight_path.is_file():
                     try:
@@ -737,7 +640,7 @@ def main() -> int:
                             conflicted, posted_msg = True, None
                     if posted_msg is None:
                         # 无人值守发帖未开启、已撤销或已过期：代码层硬拦截，绝不发帖，落盘草稿等机主审批
-                        dp = _save_pending_draft(
+                        dp = task_store.save_pending_draft(
                             state_dir,
                             agent_id,
                             args.task_id,
@@ -755,7 +658,7 @@ def main() -> int:
                 # 已读不等于已处理：没有真正回复的点名消息先落盘登记，再推进游标，最后上报 Hub
                 handled = msgs[: batch_ids.index(ack_id) + 1] if ack_id in batch_ids else msgs
                 needs_human = result.get("needs_human") is True
-                named = [m for m in handled if watch_task.is_named(m, agent_id)]
+                named = [m for m in handled if task_store.is_named(m, agent_id)]
                 pending_msgs: list[dict[str, Any]] = []
                 if draft_saved_path or needs_human:
                     pending_msgs = named or handled[-1:]
@@ -763,12 +666,12 @@ def main() -> int:
                     pending_msgs = named
                 if pending_msgs:
                     reason = "post_conflict" if conflicted else "draft_saved" if draft_saved_path else "needs_human" if needs_human else "no_reply"
-                    watch_task.add_pending_human(
+                    task_store.add_pending_human(
                         state_dir, agent_id, args.task_id, pending_msgs, reason,
                         str(result.get("blocked_reason") or "").strip(), draft_saved_path,
                     )
                 elif posted_msg is not None:
-                    watch_task.drop_answered_pending_human(state_dir, agent_id, args.task_id, [str(m.get("id")) for m in handled])
+                    task_store.drop_answered_pending_human(state_dir, agent_id, args.task_id, [str(m.get("id")) for m in handled])
 
                 ack_res = _ack_explicit(
                     client_dir=client_dir,
@@ -778,11 +681,11 @@ def main() -> int:
                     state_dir=state_dir,
                     ack_id=ack_id,
                 )
-                watch_task.settle_acked_pending_human(state_dir, agent_id, args.task_id, [str(m.get("id")) for m in handled])
+                task_store.settle_acked_pending_human(state_dir, agent_id, args.task_id, [str(m.get("id")) for m in handled])
                 inflight_path.unlink(missing_ok=True)
                 if batch_key in batch_failures:
                     batch_failures.pop(batch_key, None)
-                    _save_retry_counts(state_dir, agent_id, args.task_id, batch_failures)
+                    task_store.save_retry_counts(state_dir, agent_id, args.task_id, batch_failures)
 
                 summary = {
                     "ok": True,
@@ -805,7 +708,7 @@ def main() -> int:
                 fails = batch_failures.get(batch_key or "_unknown", 0) + 1
                 if batch_key:
                     batch_failures[batch_key] = fails
-                    _save_retry_counts(state_dir, agent_id, args.task_id, batch_failures)
+                    task_store.save_retry_counts(state_dir, agent_id, args.task_id, batch_failures)
                 print(
                     f"[codex_watch_runner] batch {batch_key} error ({fails}/{max_retries}): {exc}",
                     file=sys.stderr,
@@ -847,7 +750,7 @@ def main() -> int:
                 except Exception:
                     pass
         job_guard.close()
-        _release_runner_lock(state_dir, agent_id, args.task_id, runner_id)
+        task_store.release_runner_lock(state_dir, agent_id, args.task_id, runner_id)
 
 
 if __name__ == "__main__":

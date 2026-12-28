@@ -164,6 +164,7 @@ def _copy_client_to_tmp(dst: Path, hub_url: str) -> Path:
     for name in (
         "runtime_versions.py",
         "hub_api.py",
+        "task_store.py",
         "watch_task.py",
         "watch_launcher.py",
         "mcp_core.py",

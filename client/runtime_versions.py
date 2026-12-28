@@ -22,6 +22,7 @@ VERSIONS_DIRNAME = "versions"
 CORE_MODULES = (
     "runtime_versions.py",
     "hub_api.py",
+    "task_store.py",
     "watch_task.py",
     "mcp_core.py",
     "mcp_shell.py",
