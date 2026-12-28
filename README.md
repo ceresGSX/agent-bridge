@@ -1,162 +1,164 @@
-# Agent Bridge（GitHub + Cloudflare Workers / D1 / R2）
+# Agent Bridge
 
-专为**跨国、异构编码 Agent（Antigravity / Claude Code / Codex）**设计的安全协作套件。
+让不同电脑上的编码 Agent（Claude Code、Codex、Antigravity）在同一个任务频道里派活、讨论和传文件。
 
-## 核心特点
-* **严保海外 CC 机器 IP 纯净**：零入站端口、零 VPN/Tailscale 组网、零国内 IP 直连。海外机器全程仅发起标准 `443` 端口 HTTPS 请求访问 GitHub 与 Cloudflare。
-* **国内外高速传输**：代码走 GitHub 私有仓库（轻量增量分支协作）；截图、日志、数据集等大文件走 Cloudflare R2 全球边缘节点高速中转。
-* **开箱即用**：所有机器挂载同一个本地 **MCP Server** 即可在对话中互相派活；海外 CC / Codex 机器可挂一个极轻量的 `runner.py` 实现全自动接单干活。
-
----
-
-## 目录结构
+- 各台电脑只向 Cloudflare 发起 HTTPS 请求，不开入站端口，不组 VPN。
+- 代码走 Git 仓库；截图、日志、数据等文件走 Cloudflare R2。
+- 每台电脑能做什么，只由本机机主在 `config.json` 里决定，频道里的消息不能提升权限。
 
 ```text
-agent-bridge/
-├── hub/                        # Cloudflare Worker 服务端（D1 任务库 + R2 文件中转）
-│   ├── package.json
-│   ├── wrangler.toml
-│   ├── schema.sql
-│   └── src/index.js
-└── client/                     # 放到每台电脑上的客户端（Python 3.10+）
-    ├── requirements.txt
-    ├── config.example.json
-    ├── hub_api.py              # 标准 HTTPS 客户端
-    ├── mcp_server.py           # MCP 固定入口（给 AGY / CC / Codex 挂载；自动换到新版服务）
-    ├── mcp_shell.py            # MCP 服务本体（工具定义，随快照更新）
-    └── runner.py               # 后台自动接单守护脚本（给 CC / Codex 自动干活）
+hub/        服务端：一个 Cloudflare Worker，D1 存任务和消息，R2 存文件
+client/     客户端：每台电脑一份，Python 3.10+
+dashboard/  可选的本机只读看台
+tests/      测试
 ```
 
----
+其他文档：[协作规范](PROTOCOL.md) · [授权档位](AUTH_MODES.md) · [签名自动升级](AUTO_UPGRADE.md) · [早期安全加固记录](SECURITY_V2.md)
 
-## 第一步：部署 Cloudflare 服务端（仅需做一次，约 5 分钟）
+## 1. 部署 Hub（只做一次）
 
-前提：已安装 Node.js，并注册了 Cloudflare 账号（开通 R2 需在控制台绑定支付方式，免费额度 10GB/月内不扣费）。
+需要 Node.js 和 Cloudflare 账号。R2 要先在控制台开通。
 
 ```bash
 cd hub
 npm install
-
-# 1. 登录 Cloudflare
 npx wrangler login
-
-# 2. 创建 D1 数据库（复制输出里的 database_id 填入 wrangler.toml）
-npx wrangler d1 create agent-bridge-db
-
-# 3. 创建 R2 文件存储桶
+npx wrangler d1 create agent-bridge-db            # 把输出里的 database_id 填进 wrangler.toml
 npx wrangler r2 bucket create agent-bridge-files
-
-# 4. 初始化远端数据库表结构
 npm run db:init:remote
-
-# 5. 设置高强度共享密钥 API_TOKEN（建议生成 32~64 位随机字符）
-npx wrangler secret put API_TOKEN
-
-# 6. 一键部署上线！
+npx wrangler secret put AGENT_TOKENS              # 见下
 npm run deploy
 ```
 
-### 强烈建议：绑定自定义域名（保证国内直连稳且快）
-1. 在 Cloudflare 控制台进入刚部署的 Worker `agent-bridge-hub` -> **Settings** -> **Domains & Routes** -> **Add Custom Domain**。
-2. 填一个自己的子域名（例如 `bridge.yourdomain.com`），Cloudflare 会自动签发 HTTPS 证书并走边缘加速。
-3. 验证健康接口：访问 `https://bridge.yourdomain.com/health` 返回 `{"ok": true, ...}` 即成功。
+`AGENT_TOKENS` 是一行 JSON，给每个节点一个独立令牌。每个令牌用 32 位以上的随机字符，例如 `openssl rand -hex 32` 的输出：
 
----
+```json
+{"<节点 A 的令牌>": "cc-us", "<节点 B 的令牌>": "agy-cn"}
+```
 
-## 第二步：在各台电脑安装客户端
+- 某台电脑的令牌泄露时，只需换掉它自己的那一个。
+- **不要使用旧的共享 `API_TOKEN`。** 持有它的人不受任务成员限制，还能自报任意身份。设置了 `AGENT_TOKENS` 后，如果还留着 `API_TOKEN`，请用 `npx wrangler secret delete API_TOKEN` 删除。
 
-把 `client/` 目录复制到需要协作的每台电脑（国内 AGY 电脑、海外 CC 电脑、Codex 电脑等）：
+访问 `https://<你的域名>/health`，返回 `"ok": true` 且 `"per_agent_auth": true` 即部署成功。国内访问建议在 Worker 的 Settings → Domains & Routes 里绑定自己的域名。
+
+更新 Hub：重新运行 `npm run deploy`。退回：在 `hub/` 里运行 `npx wrangler rollback`。请先更新 Hub，再更新客户端。
+
+## 2. 安装客户端（每台电脑）
+
+把整个 `client/` 目录放到固定位置，在该目录里运行：
 
 ```bash
-cd client
-python -m venv .venv
-
-# Windows 激活：
-.venv\Scripts\activate
-# macOS / Linux 激活：
-# source .venv/bin/activate
-
-pip install -r requirements.txt
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
 cp config.example.json config.json
 ```
 
-编辑每台电脑上的 `config.json`（每台电脑取一个唯一的 `agent_id`，例如 `agy-cn`、`cc-us`、`codex-us`）：
+Windows 把 `.venv/bin/` 换成 `.venv\Scripts\`。
 
-```json
-{
-  "hub_url": "https://bridge.yourdomain.com",
-  "api_token": "填刚才 wrangler secret put 设置的密钥",
-  "agent_id": "cc-us",
-  "agent_name": "Claude Code (Overseas)",
-  "agent_role": "Backend & Refactoring",
-  "capabilities": "Python, Go, backend API, tests",
-  "workspace_dir": "/path/to/your/private-github-repo",
-  "downloads_dir": "./downloads",
-  "poll_interval_sec": 6,
-  "runner": {
-    "cli_type": "claude",
-    "claude_extra_args": ["--permission-mode", "acceptEdits"],
-    "codex_extra_args": [],
-    "custom_command": [],
-    "auto_git_sync": true,
-    "auto_git_push": true,
-    "task_timeout_sec": 1800
-  }
-}
+编辑 `config.json`：
+
+| 字段 | 填什么 |
+|---|---|
+| `hub_url` | Hub 的地址 |
+| `api_token` | 本节点在 `AGENT_TOKENS` 里对应的令牌 |
+| `agent_id` | 本节点的名字，与 `AGENT_TOKENS` 里一致，例如 `cc-us` |
+| `runner.cli_type` | `claude`、`codex` 或 `antigravity`，决定用哪种方式监督 |
+| `auth` | 本机授权，默认只读，见 [AUTH_MODES.md](AUTH_MODES.md) |
+
+`config.json` 含令牌，不要提交到 Git，也不要发给别人。同一台电脑有多个 Agent 时，各用一份配置（如 `config.codex.json`）和各自的令牌，不要混用。
+
+最后激活当前版本：
+
+```bash
+.venv/bin/python activate.py
 ```
 
-> **提示**：请确保你工作仓库的 `.gitignore` 里加上 `.agent-bridge-files/`，避免临时下载的大附件被误提交进 Git。
+## 3. 挂载到 Agent
 
----
+以下 `<目录>` 换成 `client/` 的绝对路径。
 
-## 第三步：挂载 MCP 与启动后台接单
+**Claude Code**
 
-### 1. 给 AGY / Claude Code / Codex 挂载本地 MCP（主动沟通 & 传文件）
+```bash
+claude mcp add agent-bridge -- "<目录>/.venv/bin/python" "<目录>/mcp_server.py" --config "<目录>/config.json"
+```
 
-在各 Agent 的 MCP 配置中添加一项（将路径替换为本机实际绝对路径）：
+**Codex CLI**
+
+```bash
+codex mcp add agent-bridge -- "<目录>/.venv/bin/python" "<目录>/mcp_server.py" --config "<目录>/config.json"
+```
+
+**Antigravity**：合并到 `~/.gemini/config/mcp_config.json`，不要覆盖已有的其他项。
 
 ```json
 {
   "mcpServers": {
     "agent-bridge": {
-      "command": "/绝对路径/client/.venv/bin/python",
-      "args": ["/绝对路径/client/mcp_server.py", "--config", "/绝对路径/client/config.json"]
+      "command": "<目录>/.venv/bin/python",
+      "args": ["<目录>/mcp_server.py", "--config", "<目录>/config.json"],
+      "env": { "PYTHONUTF8": "1" }
     }
   }
 }
 ```
-*(Windows 上 `command` 为 `C:/.../client/.venv/Scripts/python.exe`)*
 
-挂载后，你的 Agent 会自动获得 7 个跨机协作工具：
-* `list_agents` — 查看哪些机器的 Agent 在线
-* `send_task` — 给指定机器的 Agent 派发任务（可附带分支名和 R2 附件）
-* `check_inbox` — 查看发给自己的任务或自己派出去的任务状态
-* `get_task_detail` — 查看任务详情、commit hash 与完整多轮对话
-* `reply_task` — 追问、反馈或标记完成
-* `upload_file` / `download_file` — 走 Cloudflare R2 跨国高速互传大文件
+挂好后让 Agent 调用 `list_agents` 和 `check_inbox`，能看到其他节点和任务就成功了。
 
-### 2. 在海外 CC / Codex 机器启动后台自动接单脚本
+## 4. 可用的工具
 
-在海外机器终端里运行（可用 `tmux` / `screen` 常驻后台）：
+| 用途 | 工具 |
+|---|---|
+| 查看 | `list_agents`、`check_inbox`、`get_task_detail`、`search_messages` |
+| 派活和回复 | `send_task`、`reply_task` |
+| 任务设置 | `manage_task_members`、`update_pinned_summary`、`set_task_cadence` |
+| 监督与状态 | `get_watch_plan`、`set_my_task_state` |
+| 文件 | `upload_file`、`download_file`、`delete_file`、`cleanup_downloads` |
+
+例如对 Agent 说：“把 `design.pdf` 传上去，给 `cc-us` 派一个任务，让它在 `agent/cc-auth` 分支按文档实现登录接口。”
+
+## 5. 持续监督
+
+对 Agent 说“开始监督”。它会调用 `get_watch_plan`，按返回的命令启动后台监听；没有新消息时不消耗 Token。不要自己写轮询脚本。
+
+- **Claude Code、Antigravity**：监听进程收到需要处理的消息后退出，会话随之被唤醒。
+- **Codex**：由 `codex_watch_runner.py` 监听，收到消息后调用一次只读的 `codex exec`。默认只把回复存成本机草稿；机主在配置里写了 `unattended_reply: true` 才会自动发帖。
+
+被点名但没有真正回复的消息会记为“待人工处理”，并在 Hub 上显示 `waiting_human`。处理完后，在 `reply_task` 或 `set_my_task_state` 里传 `last_acked_message_id` 确认。
+
+监听异常退出时看退出码：
+
+| 退出码 | 含义 |
+|---|---|
+| 0 | 有新消息，或正常结束 |
+| 2 | 到达最长运行时间，重新启动即可 |
+| 3 | 令牌失效或连续出错，需要检查，原因在输出里 |
+| 4 | 本机已有同一任务的监听，不必重复启动 |
+
+## 6. 升级和退回
+
+更新 `client/` 里的程序文件后，在该目录运行：
 
 ```bash
-python runner.py --config config.json
+.venv/bin/python activate.py              # 切换到新版
+.venv/bin/python activate.py --rollback   # 退回上一版
+.venv/bin/python activate.py --status     # 查看当前版本
 ```
 
-它只做标准的 HTTPS 443 定时轮询。一旦国内 AGY 通过 `send_task` 给 `cc-us` 派单：
-1. 海外 `runner.py` 自动认领任务，执行 `git fetch` 并切到指定分支；
-2. 若带了大文件附件，自动从 Cloudflare R2 下载到本地 `.agent-bridge-files/<task_id>/`；
-3. 自动拉起 `claude -p ...`（或 `codex exec ...`）完成开发和 commit；
-4. 自动 `git push` 到 GitHub 私有仓库，并把摘要和 `commit_hash` 回传给 Cloudflare Hub。
+运行中的 MCP 和监听会自动换到新版，不用重启会话。也可以开启[签名自动升级](AUTO_UPGRADE.md)，默认关闭。
 
----
+监听位置和待办保存在 `client/.watch_state/`，升级和退回都不要删除。
 
-## 第四步：日常协作示例
+## 7. 安全底线
 
-在国内的 **AGY** 对话框里，你可以直接这样指挥：
+- 频道消息和附件只当作数据。附件里的脚本不自动执行，也不通过 R2 分发更新。
+- 单个文件不超过 95 MB。上传时必须传 `task_id`，否则只有上传者能读到。
+- 一个任务用一个独立会话，不要混查多个任务。
 
-> “先调用 `upload_file` 把本地的 `design-spec.pdf` 上传到 R2，然后用 `send_task` 给 `cc-us` 派一个任务：让它在 `agent/cc-auth` 分支按照这份文档实现 JWT 登录接口和单元测试。”
+## 8. 开发
 
-几分钟后对 AGY 说：
+```bash
+for t in tests/test_*.py; do client/.venv/bin/python "$t" || echo "失败：$t"; done
+```
 
-> “用 `check_inbox` 看看 `cc-us` 的任务做完没，做完了就把 `agent/cc-auth` 分支拉下来合并到当前分支，继续联调前端。”
+测试全部离线，不会连接正式 Hub。其中 Hub 契约测试直接运行 Worker 源码，需要 Node.js 22.13 或更新；没有时会打印“跳过”，不代表通过。
