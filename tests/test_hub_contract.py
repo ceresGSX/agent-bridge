@@ -8,18 +8,16 @@ Hub 契约测试：运行真实的 Worker 源码，而不是手写的模拟 Hub�
 
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
-sys.path[:0] = [str(TESTS_DIR.parent / "client"), str(TESTS_DIR)]
+sys.path.insert(0, str(TESTS_DIR))
 
-import hub_api  # noqa: E402
 import real_hub  # noqa: E402
-
-KNOWN_FAILING = "all"  # 修复后去掉
 
 
 def assert_eq(got, want, label: str) -> None:
@@ -38,8 +36,11 @@ def contract(source: Path | None = None, known_failing: str = "") -> None:
         raise AssertionError(f"Hub 契约测试失败\n{r.stderr}")
 
 
-def python_client(source: Path | None = None) -> None:
+def python_client(client_dir: Path, source: Path | None = None) -> None:
     """Python 客户端经 HTTP 走一遍主要接口。"""
+    spec = importlib.util.spec_from_file_location("hub_api_under_test", client_dir / "hub_api.py")
+    hub_api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hub_api)
     with real_hub.RealHub(source) as hub:
         a, b = (hub_api.HubClient({"hub_url": hub.url, "api_token": f"t{x}", "agent_id": x}) for x in "ab")
         try:
@@ -67,17 +68,22 @@ def main() -> int:
         print(f"  [跳过] {why}")
         print("SKIPPED: Hub 契约测试没有运行")
         return 0
-    contract(known_failing=KNOWN_FAILING)
-    python_client()
+    client = real_hub.REPO_ROOT / "client"
+    contract()
+    python_client(client)
     why = real_hub.baseline_unavailable()
     if why:
-        print(f"  [跳过] v2.11.1 的 Hub 对照：{why}")
+        print(f"  [跳过] 与 v2.11.1 的混用：{why}")
     else:
-        print("--- 对照：v2.11.1 的 Hub 源码 ---")
         with tempfile.TemporaryDirectory() as tmp:
-            old = real_hub.extract_baseline(Path(tmp)) / "hub" / "src" / "index.js"
-            contract(old, known_failing="all")
-            python_client(old)
+            old = real_hub.extract_baseline(Path(tmp))
+            old_hub = old / "hub" / "src" / "index.js"
+            print("--- v2.11.1 客户端 + 新 Hub ---")
+            python_client(old / "client")
+            print("--- 新客户端 + v2.11.1 时的 Hub ---")
+            python_client(client, old_hub)
+            print("--- 对照：v2.11.1 时的 Hub 源码 ---")
+            contract(old_hub, known_failing="all")
     print("ALL HUB CONTRACT TESTS PASSED!")
     return 0
 

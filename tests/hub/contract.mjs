@@ -245,6 +245,6 @@ for (const [name, fn] of Object.entries({ ...stable, ...fixed })) {
   if (all.has(name)) {
     if (err) console.log(`  [已知失败] ${name}: ${String(err.message).split('\n')[0]}`);
     else { bad++; console.log(`  [FAIL] ${name}: 已经通过，请从 known-failing 里去掉`); }
-  } else if (err) { bad++; console.log(`  [FAIL] ${name}: ${err.stack}`); } else console.log(`  [PASS] ${name}`);
+  } else if (err) { bad++; console.log(`  [FAIL] ${name}: ${err.stack.replace(/data:text[^)\s]*?(?=:\d+:\d+)/g, 'index.js')}`); } else console.log(`  [PASS] ${name}`);
 }
 process.exitCode = bad ? 1 : 0;

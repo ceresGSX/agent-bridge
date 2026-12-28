@@ -1,14 +1,19 @@
 /**
- * Agent Bridge Hub v2.7.3 — Cloudflare Workers + D1 + R2
+ * Agent Bridge Hub v2.12.0 — Cloudflare Workers + D1 + R2
  *
  * v2.5.0 新增：
  * - 自适应协作节奏：tasks.cadence / waiting_on_json / eta_at / fast_until / coordination_rev + 自动计算建议 poll_after_sec
  * - 消息级回应对象：messages.waiting_on_json（区分显式 [] 免回复与未指定）
  * - 极轻量监听接口：GET /api/tasks/:id/watch（单次仅读 2 行 D1）
  * - last_seen 60 秒内存写节流（避免 watcher 轮询消耗 D1 写额度）
+ *
+ * v2.12.0 写入规则（表结构不变）：
+ * - 只更新请求里出现的列，绝不把先前读到的整行写回去；依赖旧值的判断写进 SQL；
+ * - 一次请求的多处写入放进同一个 DB.batch（一个事务），要么全部生效，要么全部不生效；
+ * - last_acked_message_id 只前进：无效或更早的 ID 不报错，忽略并在响应里用 ack_ignored 说明。
  */
 
-const HUB_VERSION = "v2.7.3";
+const HUB_VERSION = "v2.12.0";
 const RECOMMENDED_CLIENT_VERSION = "v2.7.3";
 // 可选：已签名发布的代码 commit。只提示客户端提前检查，客户端仍以本机公钥验签为准。
 const RELEASE_COMMIT = "";
@@ -304,86 +309,102 @@ function formatMessage(row) {
   return out;
 }
 
-function extractCoordinationUpdate(body, existing) {
-  let changed = false;
-  let nextCadence = VALID_CADENCES.has(existing.cadence) ? existing.cadence : "normal";
-  let nextWaitingOnJson = existing.waiting_on_json || "";
-  let nextEtaAt = existing.eta_at || "";
-  let nextFastUntil = existing.fast_until || "";
+/** 解析请求里出现的协作字段，返回 { error, set: { 列名: 新值 } }；没出现的字段不在 set 里。 */
+function parseCoordination(body, isTaskPatch = false) {
+  const set = {};
+  const fail = (msg) => ({ error: jsonResponse({ error: msg }, 400), set });
 
   if (body.cadence !== undefined && body.cadence !== null && String(body.cadence).trim() !== "") {
-    const c = String(body.cadence).trim();
-    if (!VALID_CADENCES.has(c)) {
-      return { error: jsonResponse({ error: "Invalid cadence (must be fast|normal|long_run|paused)" }, 400) };
-    }
-    if (c !== nextCadence) changed = true;
-    nextCadence = c;
+    set.cadence = String(body.cadence).trim();
+    if (!VALID_CADENCES.has(set.cadence)) return fail("Invalid cadence (must be fast|normal|long_run|paused)");
   }
 
-  if (body.task_waiting_on !== undefined) {
-    if (body.task_waiting_on === null) {
-      if (nextWaitingOnJson !== "") changed = true;
-      nextWaitingOnJson = "";
-    } else {
-      const list = sanitizeAgentList(body.task_waiting_on);
-      if (list === null) {
-        return { error: jsonResponse({ error: "task_waiting_on must be an array of agent IDs or null" }, 400) };
-      }
-      const serialized = JSON.stringify(list);
-      if (serialized !== nextWaitingOnJson) changed = true;
-      nextWaitingOnJson = serialized;
-    }
-  } else if (body.waiting_on !== undefined && body._isTaskPatch) {
-    if (body.waiting_on === null) {
-      if (nextWaitingOnJson !== "") changed = true;
-      nextWaitingOnJson = "";
-    } else {
-      const list = sanitizeAgentList(body.waiting_on);
-      if (list === null) {
-        return { error: jsonResponse({ error: "waiting_on must be an array of agent IDs or null" }, 400) };
-      }
-      const serialized = JSON.stringify(list);
-      if (serialized !== nextWaitingOnJson) changed = true;
-      nextWaitingOnJson = serialized;
-    }
+  const field = body.task_waiting_on !== undefined ? "task_waiting_on" : isTaskPatch ? "waiting_on" : "";
+  if (field && body[field] !== undefined) {
+    const list = body[field] === null ? null : sanitizeAgentList(body[field]);
+    if (list === null && body[field] !== null) return fail(field + " must be an array of agent IDs or null");
+    set.waiting_on_json = list === null ? "" : JSON.stringify(list);
   }
 
-  if (body.eta_at !== undefined) {
-    const e = String(body.eta_at || "").trim();
-    if (e && Number.isNaN(Date.parse(e))) {
-      return { error: jsonResponse({ error: "Invalid eta_at ISO timestamp" }, 400) };
-    }
-    if (e !== nextEtaAt) changed = true;
-    nextEtaAt = e;
+  for (const col of ["eta_at", "fast_until"]) {
+    if (body[col] === undefined) continue;
+    set[col] = String(body[col] || "").trim();
+    if (set[col] && Number.isNaN(Date.parse(set[col]))) return fail("Invalid " + col + " ISO timestamp");
   }
 
-  if (body.fast_until !== undefined) {
-    const f = String(body.fast_until || "").trim();
-    if (f && Number.isNaN(Date.parse(f))) {
-      return { error: jsonResponse({ error: "Invalid fast_until ISO timestamp" }, 400) };
-    }
-    if (f !== nextFastUntil) changed = true;
-    nextFastUntil = f;
-  }
-
-  let nextPinned = existing.pinned_summary || "";
   if (body.pinned_summary !== undefined && body.pinned_summary !== null) {
-    const ps = String(body.pinned_summary).slice(0, 4000);
-    if (ps !== nextPinned) changed = true;
-    nextPinned = ps;
+    set.pinned_summary = String(body.pinned_summary).slice(0, 4000);
   }
+  return { error: null, set };
+}
 
-  const nextRev = Number(existing.coordination_rev || 0) + (changed ? 1 : 0);
-  return {
-    error: null,
-    changed,
-    cadence: nextCadence,
-    waiting_on_json: nextWaitingOnJson,
-    eta_at: nextEtaAt,
-    fast_until: nextFastUntil,
-    pinned_summary: nextPinned,
-    coordination_rev: nextRev,
-  };
+/**
+ * 更新任务的指定列。coord 里的列与当时的值不同才让 coordination_rev 加一。
+ * guard 是附加的 SQL 条件 { sql, args }，不成立就什么都不改。
+ */
+function taskUpdateStatement(env, taskId, now, fields, coord, guard = null) {
+  const cols = { ...fields, ...coord };
+  const assigns = Object.keys(cols).map((c) => c + " = ?");
+  const args = Object.values(cols);
+  if (Object.keys(coord).length) {
+    const differs = Object.keys(coord).map((c) => "COALESCE(" + c + ", '') != ?").join(" OR ");
+    assigns.push("coordination_rev = COALESCE(coordination_rev, 0) + (CASE WHEN " + differs + " THEN 1 ELSE 0 END)");
+    args.push(...Object.values(coord));
+  }
+  return env.DB.prepare(
+    "UPDATE tasks SET " + [...assigns, "updated_at = ?"].join(", ") + " WHERE id = ?" + (guard ? " AND " + guard.sql : "")
+  ).bind(...args, now, taskId, ...(guard ? guard.args : []));
+}
+
+/**
+ * 写入成员状态的指定列；没有记录时其余列用表的默认值。
+ * ackId 必须是本任务里真实存在、且比已记录位置更新的消息才生效，先后按 rowid 判断。
+ */
+function memberStateStatement(env, taskId, agentId, now, fields, ackId = "", guard = null) {
+  const cols = { ...fields, updated_at: now };
+  const names = Object.keys(cols);
+  const values = names.map(() => "?");
+  const args = Object.values(cols);
+  const updates = names.map((c) => c + " = excluded." + c);
+  if (ackId) {
+    const rank = (expr) =>
+      "COALESCE((SELECT rowid FROM messages WHERE task_id = excluded.task_id AND id = " + expr + "), 0)";
+    const forward = rank("excluded.last_acked_message_id") + " > " + rank("task_member_states.last_acked_message_id");
+    const known = "(SELECT id FROM messages WHERE task_id = ? AND id = ?)";
+    const auto = { last_acked_message_id: ["COALESCE(" + known + ", '')", [taskId, ackId]] };
+    if (!("last_processed_at" in fields)) {
+      auto.last_processed_at = ["CASE WHEN " + known + " IS NOT NULL THEN ? ELSE '' END", [taskId, ackId, now]];
+    }
+    for (const [col, [expr, exprArgs]] of Object.entries(auto)) {
+      names.push(col);
+      values.push(expr);
+      args.push(...exprArgs);
+      updates.push(col + " = CASE WHEN " + forward + " THEN excluded." + col + " ELSE task_member_states." + col + " END");
+    }
+  }
+  return env.DB.prepare(
+    "INSERT INTO task_member_states (task_id, agent_id, " + names.join(", ") + ") SELECT ?, ?, " + values.join(", ") +
+    " WHERE " + (guard ? guard.sql : "1") +
+    " ON CONFLICT(task_id, agent_id) DO UPDATE SET " + updates.join(", ")
+  ).bind(taskId, agentId, ...args, ...(guard ? guard.args : []));
+}
+
+function selectMemberState(env, taskId, agentId) {
+  return env.DB.prepare("SELECT * FROM task_member_states WHERE task_id = ? AND agent_id = ?").bind(taskId, agentId);
+}
+
+/** 确认位置没有被采用时给客户端的说明；不作为错误返回，旧客户端不受影响。 */
+function ackNote(ackId, memberRow) {
+  const current = memberRow?.last_acked_message_id || "";
+  if (!ackId || current === ackId) return {};
+  return { ack_ignored: { requested: ackId, current, reason: "unknown_or_older_message" } };
+}
+
+function auditStatement(env, taskId, text, now, guard = null) {
+  return env.DB.prepare(
+    "INSERT INTO messages (id, task_id, sender, content, attachments_json, client_message_id, waiting_on_json, created_at) " +
+    "SELECT ?, ?, 'system', ?, '[]', '', '[]', ? WHERE " + (guard ? guard.sql : "1")
+  ).bind(crypto.randomUUID().slice(0, 12), taskId, "[系统审计] " + text, now, ...(guard ? guard.args : []));
 }
 
 function formatMemberState(row) {
@@ -495,23 +516,15 @@ function touchMemberWatchState(env, ctx, taskId, agentId, request) {
   memberWatchTouchCache.set(cacheKey, { sig, ts: nowMs });
 
   const now = nowIso();
-  const ackProcessedAt = ackId ? now : "";
-  const p = env.DB.prepare(
-    `INSERT INTO task_member_states
-      (task_id, agent_id, watch_state, watch_mode, poll_sec, watch_until, last_poll_at, last_processed_at, last_acked_message_id, watcher_id, client_version, updated_at)
-     VALUES (?, ?, 'watching', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(task_id, agent_id) DO UPDATE SET
-       watch_state = 'watching',
-       watch_mode = excluded.watch_mode,
-       poll_sec = excluded.poll_sec,
-       watch_until = CASE WHEN excluded.watch_until != '' THEN excluded.watch_until ELSE task_member_states.watch_until END,
-       last_poll_at = excluded.last_poll_at,
-       last_processed_at = CASE WHEN excluded.last_acked_message_id != '' AND excluded.last_acked_message_id != task_member_states.last_acked_message_id THEN excluded.last_processed_at ELSE task_member_states.last_processed_at END,
-       last_acked_message_id = CASE WHEN excluded.last_acked_message_id != '' THEN excluded.last_acked_message_id ELSE task_member_states.last_acked_message_id END,
-       watcher_id = CASE WHEN excluded.watcher_id != '' THEN excluded.watcher_id ELSE task_member_states.watcher_id END,
-       client_version = CASE WHEN excluded.client_version != '' THEN excluded.client_version ELSE task_member_states.client_version END,
-       updated_at = excluded.updated_at`
-  ).bind(taskId, agentId, watchMode, pollSec, watchUntil, now, ackProcessedAt, ackId, watcherId, clientVer, now).run().catch(() => {});
+  const p = memberStateStatement(env, taskId, agentId, now, {
+    watch_state: "watching",
+    watch_mode: watchMode,
+    poll_sec: pollSec,
+    last_poll_at: now,
+    ...(watchUntil ? { watch_until: watchUntil } : {}),
+    ...(watcherId ? { watcher_id: watcherId } : {}),
+    ...(clientVer ? { client_version: clientVer } : {}),
+  }, ackId).run().catch(() => {});
   if (ctx && typeof ctx.waitUntil === "function") {
     ctx.waitUntil(p);
   }
@@ -625,6 +638,94 @@ async function validateParentAndSubset(env, parentTaskId, agentId, childParticip
   return null;
 }
 
+/** 计算成员增减后的名单。返回 { error } 或 { members, notes }；notes 为空表示没有实际变化。 */
+function applyMemberChange(task, agentId, body, now) {
+  const fail = (msg, status) => ({ error: jsonResponse({ error: msg }, status) });
+  if (agentId && task.from_agent !== agentId) {
+    return fail("Forbidden: only the task creator (from_agent) can modify participants", 403);
+  }
+  const current = parseParticipants(task);
+  if (current.isBroadcast) return fail("Cannot add/remove individual participants on a broadcast (*) task", 400);
+
+  const memberMap = new Map(current.members.map((m) => [m.id, m]));
+  const ids = (raw) => (Array.isArray(raw) ? raw.map((x) => String(x || "").trim()).filter(Boolean) : []);
+  const shareHist = Boolean(body.share_history);
+  const notes = [];
+
+  const added = [];
+  for (const id of ids(body.add_participants)) {
+    if (id === "*" || memberMap.has(id)) continue;
+    memberMap.set(id, { id, joined_at: now, share_history: shareHist });
+    added.push(id);
+  }
+  if (added.length) notes.push(agentId + " 添加了成员: " + added.join(", ") + " (share_history=" + shareHist + ")");
+
+  const removed = [];
+  for (const id of ids(body.remove_participants)) {
+    if (id === task.from_agent) return fail("Cannot remove task creator (from_agent)", 400);
+    if (id === task.to_agent) return fail("Cannot remove primary assignee (to_agent)", 400);
+    if (memberMap.delete(id)) removed.push(id);
+  }
+  if (removed.length) notes.push(agentId + " 移除了成员: " + removed.join(", "));
+
+  if (memberMap.size > 20) return fail("Too many participants (max 20)", 400);
+  return { members: Array.from(memberMap.values()), notes };
+}
+
+async function patchTask(env, task, agentId, body) {
+  if (!canMutateTaskMeta(task, agentId)) {
+    return jsonResponse({ error: "Forbidden: only the creator can modify a broadcast task" }, 403);
+  }
+  const coord = parseCoordination(body, true);
+  if (coord.error) return coord.error;
+
+  const fields = {};
+  if (body.status) fields.status = body.status;
+  for (const col of ["result_summary", "commit_hash", "branch"]) {
+    if (body[col] !== undefined) fields[col] = body[col];
+  }
+  const channel = body.channel !== undefined ? body.channel : body.project;
+  if (channel !== undefined) fields.channel = channel;
+  if (body.parent_task_id !== undefined) fields.parent_task_id = String(body.parent_task_id).trim();
+
+  const wantsMemberChange =
+    body.add_participants !== undefined || body.remove_participants !== undefined || body.participants !== undefined;
+
+  // 成员名单是一整列 JSON，只能读出来改完再写。写入时要求它仍是读到的样子，被别人抢先改过就重新读、重新算
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (attempt) task = await env.DB.prepare("SELECT * FROM tasks WHERE id = ?").bind(task.id).first();
+    const now = nowIso();
+    let change = { members: null, notes: [] };
+    if (wantsMemberChange) {
+      change = applyMemberChange(task, agentId, body, now);
+      if (change.error) return change.error;
+    }
+    const parentId = fields.parent_task_id ?? (wantsMemberChange ? task.parent_task_id || "" : "");
+    if (parentId) {
+      const current = parseParticipants(task);
+      const spec = change.members || (current.isBroadcast ? "*" : current.members);
+      const parentErr = await validateParentAndSubset(env, parentId, agentId, spec);
+      if (parentErr) return parentErr;
+    }
+
+    const membersChanged = change.notes.length > 0;
+    const unchanged = { sql: "COALESCE((SELECT participants_json FROM tasks WHERE id = ?), '') = ?", args: [task.id, task.participants_json || ""] };
+    const guard = membersChanged ? unchanged : null;
+    const results = await env.DB.batch([
+      env.DB.prepare("SELECT " + unchanged.sql + " AS ok").bind(...unchanged.args),
+      ...(membersChanged ? [auditStatement(env, task.id, change.notes.join("；"), now, guard)] : []),
+      taskUpdateStatement(
+        env, task.id, now, membersChanged ? { ...fields, participants_json: JSON.stringify(change.members) } : fields, coord.set, guard
+      ),
+      env.DB.prepare("SELECT * FROM tasks WHERE id = ?").bind(task.id),
+    ]);
+    if (!membersChanged || results[0].results[0].ok) {
+      return jsonResponse({ task: formatTask(results[results.length - 1].results[0]) });
+    }
+  }
+  return jsonResponse({ error: "Conflict: participants are being changed by another request, please retry" }, 409);
+}
+
 function buildSearchSnippet(content, query, previewChars) {
   const text = String(content || "");
   const lowerText = text.toLowerCase();
@@ -679,6 +780,8 @@ export default {
         compact_responses: true,
         member_states: true,
         member_state_throttle_sec: 180,
+        atomic_writes: true,
+        monotonic_ack: true,
       });
     }
 
@@ -913,11 +1016,13 @@ export default {
         const includeMembers = searchParams.get("include_members") === "1" || searchParams.get("include_members") === "true";
         const resp = {
           task_id: taskId,
+          title: existing.title,
           status: existing.status,
           cadence: VALID_CADENCES.has(existing.cadence) ? existing.cadence : "normal",
           waiting_on: parseOptionalAgentList(existing.waiting_on_json),
           eta_at: existing.eta_at || "",
           fast_until: existing.fast_until || "",
+          pinned_summary: existing.pinned_summary || "",
           coordination_rev: Number(existing.coordination_rev || 0),
           poll_after_sec: computePollAfterSec(existing, lastMsgAt),
           last_message_id: lastRow?.id || "",
@@ -944,76 +1049,31 @@ export default {
         if (!agentId) return jsonResponse({ error: "Agent token required" }, 403);
 
         const body = await request.json();
-        const prev = await env.DB.prepare("SELECT * FROM task_member_states WHERE task_id = ? AND agent_id = ?")
-          .bind(taskId, agentId).first();
         const now = nowIso();
+        const fields = {};
+        for (const [col, allowed] of [["watch_state", VALID_WATCH_STATES], ["watch_mode", VALID_WATCH_MODES], ["work_state", VALID_WORK_STATES]]) {
+          if (body[col] === undefined) continue;
+          fields[col] = String(body[col] || "").trim();
+          if (!allowed.has(fields[col])) return jsonResponse({ error: "Invalid " + col }, 400);
+        }
+        if (fields.work_state !== undefined) fields.work_updated_at = now;
+        if (body.poll_sec !== undefined) fields.poll_sec = clampInt(body.poll_sec, 0, 0, 3600);
+        for (const [col, max] of [["watch_until", 64], ["last_poll_at", 64], ["last_wakeup_at", 64], ["last_processed_at", 64], ["watcher_id", 64], ["note", 120]]) {
+          if (body[col] !== undefined) fields[col] = String(body[col] || "").trim().slice(0, max);
+        }
+        const clientVer = String(request.headers.get("X-Client-Version") || body.client_version || "").trim().slice(0, 32);
+        if (clientVer) fields.client_version = clientVer;
+        const ackId = String(body.last_acked_message_id || "").trim();
 
-        let nextWatchState = prev?.watch_state || "off";
-        if (body.watch_state !== undefined) {
-          const ws = String(body.watch_state || "").trim();
-          if (!VALID_WATCH_STATES.has(ws)) return jsonResponse({ error: "Invalid watch_state" }, 400);
-          nextWatchState = ws;
-        }
-        let nextWatchMode = prev?.watch_mode || "manual";
-        if (body.watch_mode !== undefined) {
-          const wm = String(body.watch_mode || "").trim();
-          if (!VALID_WATCH_MODES.has(wm)) return jsonResponse({ error: "Invalid watch_mode" }, 400);
-          nextWatchMode = wm;
-        }
-        const nextPollSec = body.poll_sec !== undefined ? clampInt(body.poll_sec, 0, 0, 3600) : Number(prev?.poll_sec || 0);
-        const nextWatchUntil = body.watch_until !== undefined ? String(body.watch_until || "").trim() : (prev?.watch_until || "");
-        const nextLastPoll = body.last_poll_at !== undefined ? String(body.last_poll_at || "").trim() : (prev?.last_poll_at || "");
-        const nextLastWake = body.last_wakeup_at !== undefined ? String(body.last_wakeup_at || "").trim() : (prev?.last_wakeup_at || "");
-
-        let nextWorkState = prev?.work_state || "idle";
-        let nextWorkUpdated = prev?.work_updated_at || "";
-        if (body.work_state !== undefined) {
-          const wks = String(body.work_state || "").trim();
-          if (!VALID_WORK_STATES.has(wks)) return jsonResponse({ error: "Invalid work_state" }, 400);
-          nextWorkState = wks;
-          nextWorkUpdated = now;
-        }
-        const nextAckId = body.last_acked_message_id !== undefined ? String(body.last_acked_message_id || "").trim() : (prev?.last_acked_message_id || "");
-        let nextLastProcessed = prev?.last_processed_at || "";
-        if (body.last_processed_at !== undefined) {
-          nextLastProcessed = String(body.last_processed_at || "").trim();
-        } else if (body.last_acked_message_id !== undefined && nextAckId && nextAckId !== (prev?.last_acked_message_id || "")) {
-          nextLastProcessed = now;
-        }
-        const nextWatcherId = body.watcher_id !== undefined ? String(body.watcher_id || "").trim().slice(0, 64) : (prev?.watcher_id || "");
-        const nextClientVer = (request.headers.get("X-Client-Version") || body.client_version || prev?.client_version || "").trim().slice(0, 32);
-        const nextNote = body.note !== undefined ? String(body.note || "").trim().slice(0, 120) : (prev?.note || "");
-
-        await env.DB.prepare(
-          `INSERT INTO task_member_states
-            (task_id, agent_id, watch_state, watch_mode, poll_sec, watch_until, last_poll_at, last_wakeup_at, work_state, work_updated_at, last_processed_at, last_acked_message_id, watcher_id, client_version, note, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(task_id, agent_id) DO UPDATE SET
-             watch_state = excluded.watch_state,
-             watch_mode = excluded.watch_mode,
-             poll_sec = excluded.poll_sec,
-             watch_until = excluded.watch_until,
-             last_poll_at = excluded.last_poll_at,
-             last_wakeup_at = excluded.last_wakeup_at,
-             work_state = excluded.work_state,
-             work_updated_at = excluded.work_updated_at,
-             last_processed_at = excluded.last_processed_at,
-             last_acked_message_id = excluded.last_acked_message_id,
-             watcher_id = excluded.watcher_id,
-             client_version = excluded.client_version,
-             note = excluded.note,
-             updated_at = excluded.updated_at`
-        ).bind(
-          taskId, agentId, nextWatchState, nextWatchMode, nextPollSec, nextWatchUntil,
-          nextLastPoll, nextLastWake, nextWorkState, nextWorkUpdated, nextLastProcessed,
-          nextAckId, nextWatcherId, nextClientVer, nextNote, now
-        ).run();
+        const [, after] = await env.DB.batch([
+          memberStateStatement(env, taskId, agentId, now, fields, ackId),
+          selectMemberState(env, taskId, agentId),
+        ]);
+        const saved = after.results[0];
 
         // 清除节流缓存以便后续监听立即可感知变化
         memberWatchTouchCache.delete(taskId + ":" + agentId);
-        const saved = await env.DB.prepare("SELECT * FROM task_member_states WHERE task_id = ? AND agent_id = ?")
-          .bind(taskId, agentId).first();
-        return jsonResponse({ ok: true, task_id: taskId, member_state: formatMemberState(saved) });
+        return jsonResponse({ ok: true, task_id: taskId, member_state: formatMemberState(saved), ...ackNote(ackId, saved) });
       }
 
       const searchMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/messages\/search$/);
@@ -1184,133 +1244,7 @@ export default {
         }
 
         if (!isMessages && method === "PATCH") {
-          if (!canMutateTaskMeta(existing, boundAgentId)) {
-            return jsonResponse(
-              { error: "Forbidden: only the creator can modify a broadcast task" },
-              403
-            );
-          }
-          const body = await request.json();
-          const now = nowIso();
-
-          const coord = extractCoordinationUpdate({ ...body, _isTaskPatch: true }, existing);
-          if (coord.error) return coord.error;
-
-          const wantsMemberChange =
-            body.add_participants !== undefined ||
-            body.remove_participants !== undefined ||
-            body.participants !== undefined;
-
-          let nextParticipantsJson = existing.participants_json || "";
-          const auditNotes = [];
-
-          if (wantsMemberChange) {
-            if (boundAgentId && existing.from_agent !== boundAgentId) {
-              return jsonResponse(
-                { error: "Forbidden: only the task creator (from_agent) can modify participants" },
-                403
-              );
-            }
-            const curP = parseParticipants(existing);
-            if (curP.isBroadcast) {
-              return jsonResponse({ error: "Cannot add/remove individual participants on a broadcast (*) task" }, 400);
-            }
-            const memberMap = new Map(curP.members.map((m) => [m.id, m]));
-            const shareHist = Boolean(body.share_history);
-
-            if (Array.isArray(body.add_participants)) {
-              const added = [];
-              for (const rawId of body.add_participants) {
-                const aid = String(rawId || "").trim();
-                if (aid && aid !== "*" && !memberMap.has(aid)) {
-                  memberMap.set(aid, { id: aid, joined_at: now, share_history: shareHist });
-                  added.push(aid);
-                }
-              }
-              if (added.length) {
-                auditNotes.push(boundAgentId + " 添加了成员: " + added.join(", ") + " (share_history=" + shareHist + ")");
-              }
-            }
-
-            if (Array.isArray(body.remove_participants)) {
-              const removed = [];
-              for (const rawId of body.remove_participants) {
-                const aid = String(rawId || "").trim();
-                if (!aid) continue;
-                if (aid === existing.from_agent) {
-                  return jsonResponse({ error: "Cannot remove task creator (from_agent)" }, 400);
-                }
-                if (aid === existing.to_agent) {
-                  return jsonResponse({ error: "Cannot remove primary assignee (to_agent)" }, 400);
-                }
-                if (memberMap.delete(aid)) {
-                  removed.push(aid);
-                }
-              }
-              if (removed.length) {
-                auditNotes.push(boundAgentId + " 移除了成员: " + removed.join(", "));
-              }
-            }
-
-            if (memberMap.size > 20) {
-              return jsonResponse({ error: "Too many participants (max 20)" }, 400);
-            }
-            const nextMembers = Array.from(memberMap.values());
-            const parentCheckId = body.parent_task_id !== undefined ? String(body.parent_task_id).trim() : (existing.parent_task_id || "");
-            if (parentCheckId) {
-              const subsetErr = await validateParentAndSubset(env, parentCheckId, boundAgentId, nextMembers);
-              if (subsetErr) return subsetErr;
-            }
-            nextParticipantsJson = JSON.stringify(nextMembers);
-          }
-
-          const nextChannel = body.channel !== undefined
-            ? body.channel
-            : (body.project !== undefined ? body.project : existing.channel || "");
-          const nextParent = body.parent_task_id !== undefined
-            ? String(body.parent_task_id).trim()
-            : (existing.parent_task_id || "");
-
-          if (body.parent_task_id !== undefined && nextParent && !wantsMemberChange) {
-            const curP = parseParticipants(existing);
-            const parentErr = await validateParentAndSubset(
-              env,
-              nextParent,
-              boundAgentId,
-              curP.isBroadcast ? "*" : curP.members
-            );
-            if (parentErr) return parentErr;
-          }
-
-          await env.DB.prepare(
-            "UPDATE tasks SET status = ?, result_summary = ?, pinned_summary = ?, commit_hash = ?, branch = ?, channel = ?, parent_task_id = ?, participants_json = ?, cadence = ?, waiting_on_json = ?, eta_at = ?, fast_until = ?, coordination_rev = ?, updated_at = ? WHERE id = ?"
-          ).bind(
-            body.status || existing.status,
-            body.result_summary !== undefined ? body.result_summary : existing.result_summary,
-            coord.pinned_summary,
-            body.commit_hash !== undefined ? body.commit_hash : existing.commit_hash,
-            body.branch !== undefined ? body.branch : existing.branch,
-            nextChannel,
-            nextParent,
-            nextParticipantsJson,
-            coord.cadence,
-            coord.waiting_on_json,
-            coord.eta_at,
-            coord.fast_until,
-            coord.coordination_rev,
-            now,
-            taskId
-          ).run();
-
-          if (auditNotes.length) {
-            const sysId = crypto.randomUUID().slice(0, 12);
-            await env.DB.prepare(
-              "INSERT INTO messages (id, task_id, sender, content, attachments_json, client_message_id, waiting_on_json, created_at) VALUES (?, ?, 'system', ?, '[]', '', '[]', ?)"
-            ).bind(sysId, taskId, "[系统审计] " + auditNotes.join("；"), now).run();
-          }
-
-          const updated = await env.DB.prepare("SELECT * FROM tasks WHERE id = ?").bind(taskId).first();
-          return jsonResponse({ task: formatTask(updated) });
+          return await patchTask(env, existing, boundAgentId, await request.json());
         }
 
         if (isMessages && method === "POST") {
@@ -1346,7 +1280,9 @@ export default {
             msgWaitingOnJson = JSON.stringify(msgWo);
           }
 
-          if (clientMessageId) {
+          // 相同幂等键已经发过：内容一致返回原消息，不一致报冲突；没发过返回 null
+          const findDuplicate = async () => {
+            if (!clientMessageId) return null;
             const dup = await env.DB.prepare(
               "SELECT * FROM messages WHERE task_id = ? AND sender = ? AND client_message_id = ?"
             ).bind(taskId, sender, clientMessageId).first();
@@ -1369,9 +1305,12 @@ export default {
                 409
               );
             }
-          }
+            return null;
+          };
 
-          if (expectedLastId) {
+          // 对方读到 expected_last_message_id 之后又有新消息：返回 409 和这些新消息；没有则返回 null
+          const findStaleCursor = async () => {
+            if (!expectedLastId) return null;
             const latestRow = visibleSince
               ? await env.DB.prepare("SELECT id, rowid FROM messages WHERE task_id = ? AND created_at >= ? ORDER BY rowid DESC LIMIT 1")
                   .bind(taskId, visibleSince).first()
@@ -1429,79 +1368,86 @@ export default {
                 409
               );
             }
-          }
+            return null;
+          };
+
+          const rejected = (await findDuplicate()) || (await findStaleCursor());
+          if (rejected) return rejected;
 
           const attachErr = await validateAttachmentsForTask(env, taskId, sender, attachments);
           if (attachErr) return attachErr;
 
           const allowMetaUpdate = canMutateTaskMeta(existing, boundAgentId);
-          const coord = allowMetaUpdate
-            ? extractCoordinationUpdate(body, existing)
-            : {
-                error: null,
-                cadence: existing.cadence || "normal",
-                waiting_on_json: existing.waiting_on_json || "",
-                eta_at: existing.eta_at || "",
-                fast_until: existing.fast_until || "",
-                pinned_summary: existing.pinned_summary || "",
-                coordination_rev: Number(existing.coordination_rev || 0),
-              };
+          const coord = allowMetaUpdate ? parseCoordination(body) : { error: null, set: {} };
           if (coord.error) return coord.error;
+          const taskFields = {};
+          if (allowMetaUpdate) {
+            if (body.status) taskFields.status = body.status;
+            if (body.commit_hash !== undefined) taskFields.commit_hash = body.commit_hash;
+            if (body.result_summary !== undefined) taskFields.result_summary = body.result_summary;
+          }
 
           const msgId = crypto.randomUUID().slice(0, 12);
           const now = nowIso();
 
-          await env.DB.prepare(
-            "INSERT INTO messages (id, task_id, sender, content, attachments_json, client_message_id, waiting_on_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-          ).bind(msgId, taskId, sender, content, attachmentsJson, clientMessageId, msgWaitingOnJson, now).run();
+          // 上面的检查和这里的写入之间可能又有新消息，所以插入时在同一条 SQL 里再判断一次；
+          // 消息没有插进去（posted 不成立）时，后面几条也都不生效
+          const latestId = visibleSince
+            ? { sql: "(SELECT id FROM messages WHERE task_id = ? AND created_at >= ? ORDER BY rowid DESC LIMIT 1)", args: [taskId, visibleSince] }
+            : { sql: "(SELECT id FROM messages WHERE task_id = ? ORDER BY rowid DESC LIMIT 1)", args: [taskId] };
+          const upToDate = expectedLastId
+            ? { sql: "COALESCE(" + latestId.sql + ", ?) = ?", args: [...latestId.args, expectedLastId, expectedLastId] }
+            : { sql: "1", args: [] };
+          const posted = { sql: "EXISTS (SELECT 1 FROM messages WHERE id = ?)", args: [msgId] };
+          const batch = [
+            env.DB.prepare(
+              "INSERT INTO messages (id, task_id, sender, content, attachments_json, client_message_id, waiting_on_json, created_at) SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE " + upToDate.sql
+            ).bind(msgId, taskId, sender, content, attachmentsJson, clientMessageId, msgWaitingOnJson, now, ...upToDate.args),
+            taskUpdateStatement(env, taskId, now, taskFields, coord.set, posted),
+            env.DB.prepare("SELECT coordination_rev, " + posted.sql + " AS posted FROM tasks WHERE id = ?").bind(...posted.args, taskId),
+          ];
 
-          await env.DB.prepare(
-            "UPDATE tasks SET status = ?, commit_hash = ?, result_summary = ?, pinned_summary = ?, cadence = ?, waiting_on_json = ?, eta_at = ?, fast_until = ?, coordination_rev = ?, updated_at = ? WHERE id = ?"
-          ).bind(
-            allowMetaUpdate && body.status ? body.status : existing.status,
-            allowMetaUpdate && body.commit_hash !== undefined ? body.commit_hash : existing.commit_hash,
-            allowMetaUpdate && body.result_summary !== undefined ? body.result_summary : existing.result_summary,
-            coord.pinned_summary,
-            coord.cadence,
-            coord.waiting_on_json,
-            coord.eta_at,
-            coord.fast_until,
-            coord.coordination_rev,
-            now,
-            taskId
-          ).run();
-
-          if (boundAgentId) {
-            const reqWorkState = VALID_WORK_STATES.has(body.work_state) ? body.work_state : null;
-            const reqNote = body.member_note !== undefined ? String(body.member_note || "").trim().slice(0, 120) : null;
-            const reqAckId = typeof body.last_acked_message_id === "string" ? body.last_acked_message_id.trim().slice(0, 64) : "";
-            const clientVer = (request.headers.get("X-Client-Version") || "").trim().slice(0, 32);
-            // v2.7.1 修复：发帖仅证明发过回复，绝不自动覆盖 last_acked_message_id / last_processed_at（仅显式传入时才更新）
-            if (reqWorkState !== null || reqNote !== null || reqAckId) {
-              const ackProcessedAt = reqAckId ? now : "";
-              const statePromise = env.DB.prepare(
-                `INSERT INTO task_member_states
-                  (task_id, agent_id, work_state, work_updated_at, last_processed_at, last_acked_message_id, client_version, note, updated_at)
-                 VALUES (?, ?, COALESCE(?, 'idle'), CASE WHEN ? IS NOT NULL THEN ? ELSE '' END, ?, ?, ?, COALESCE(?, ''), ?)
-                 ON CONFLICT(task_id, agent_id) DO UPDATE SET
-                   work_state = COALESCE(?, task_member_states.work_state),
-                   work_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE task_member_states.work_updated_at END,
-                   last_processed_at = CASE WHEN excluded.last_acked_message_id != '' THEN excluded.last_processed_at ELSE task_member_states.last_processed_at END,
-                   last_acked_message_id = CASE WHEN excluded.last_acked_message_id != '' THEN excluded.last_acked_message_id ELSE task_member_states.last_acked_message_id END,
-                   client_version = CASE WHEN excluded.client_version != '' THEN excluded.client_version ELSE task_member_states.client_version END,
-                   note = COALESCE(?, task_member_states.note),
-                   updated_at = excluded.updated_at`
-              ).bind(
-                taskId, boundAgentId, reqWorkState, reqWorkState, now, ackProcessedAt, reqAckId, clientVer, reqNote, now,
-                reqWorkState, reqWorkState, now, reqNote
-              ).run().catch(() => {});
-              if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(statePromise);
-            }
+          // v2.7.1：发帖只证明发过回复，仅显式传入时才更新 last_acked_message_id / last_processed_at
+          const ackId = typeof body.last_acked_message_id === "string" ? body.last_acked_message_id.trim().slice(0, 64) : "";
+          const memberFields = {};
+          if (VALID_WORK_STATES.has(body.work_state)) {
+            memberFields.work_state = body.work_state;
+            memberFields.work_updated_at = now;
           }
+          if (body.member_note !== undefined) memberFields.note = String(body.member_note || "").trim().slice(0, 120);
+          const updatesMember = Boolean(boundAgentId && (ackId || Object.keys(memberFields).length));
+          if (updatesMember) {
+            const clientVer = (request.headers.get("X-Client-Version") || "").trim().slice(0, 32);
+            if (clientVer) memberFields.client_version = clientVer;
+            batch.push(
+              memberStateStatement(env, taskId, boundAgentId, now, memberFields, ackId, posted),
+              selectMemberState(env, taskId, boundAgentId)
+            );
+          }
+
+          let results;
+          try {
+            results = await env.DB.batch(batch);
+          } catch (err) {
+            const dup = await findDuplicate(); // 同一幂等键的另一个请求抢先写入
+            if (dup) return dup;
+            throw err;
+          }
+          const outcome = results[2].results[0];
+          if (!outcome?.posted) {
+            const late = (await findDuplicate()) || (await findStaleCursor());
+            if (late) return late;
+            throw new Error("message was not stored");
+          }
+
           const respMsg = { id: msgId, task_id: taskId, sender, content, attachments, created_at: now };
           if (clientMessageId) respMsg.client_message_id = clientMessageId;
           if (msgWaitingOnJson) respMsg.waiting_on = safeJsonParse(msgWaitingOnJson, []);
-          return jsonResponse({ message: respMsg, coordination_rev: coord.coordination_rev }, 201);
+          return jsonResponse({
+            message: respMsg,
+            coordination_rev: Number(outcome.coordination_rev || 0),
+            ...(updatesMember ? ackNote(ackId, results[4].results[0]) : {}),
+          }, 201);
         }
       }
 
@@ -1814,11 +1760,7 @@ export default {
 
           let audited = false;
           if (task && !isAutoCleanup) {
-            const sysId = crypto.randomUUID().slice(0, 12);
-            const now = nowIso();
-            await env.DB.prepare(
-              "INSERT INTO messages (id, task_id, sender, content, attachments_json, client_message_id, waiting_on_json, created_at) VALUES (?, ?, 'system', ?, '[]', '', '[]', ?)"
-            ).bind(sysId, task.id, "[系统审计] " + (boundAgentId || "system") + " 删除了 R2 文件: " + key, now).run();
+            await auditStatement(env, task.id, (boundAgentId || "system") + " 删除了 R2 文件: " + key, nowIso()).run();
             audited = true;
           }
 
