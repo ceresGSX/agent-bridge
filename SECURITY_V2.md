@@ -10,20 +10,5 @@
   * `POST /api/agents/heartbeat`、`POST /api/tasks`、`POST /api/tasks/:id/messages`、`PUT /api/files/:key` 全部强制使用 Token 对应的 `boundAgentId`，客户端无法冒充其他 Agent 身份。
 * **健康检查升级**：`GET /health` 返回 `version: "v2"` 与 `per_agent_auth: true`。
 
-## 2. 客户端 `runner.py` v2 加固 (`client/runner.py`)
-* **默认只读 + 默认不自动推送**：
-  * `claude_extra_args` 默认值改为 `["--permission-mode", "plan"]`（零写权限，绝不默认 `acceptEdits`）。
-  * `auto_git_push` 默认值改为 `false`。
-  * 轮询默认 30 秒，心跳 60 秒，支持 `--once` 单次执行后自动退出。
-* **禁用恶意仓库 Git Hooks**：
-  * 所有 Git 调用统一包装为 `git -c core.hooksPath=/dev/null ...`。
-* **工作区与配置隔离警告**：
-  * `check_workspace_isolation()` 检查 `workspace_dir` 是否混入 `runner.py`、`mcp_server.py`、`config*.json`。
-* **分支命名空间护栏**：
-  * `is_safe_push_branch()` 强制只允许推送 `agent/<agent_id>-*` 分支，拒绝 `main`/`master` 及 force push。
-* **敏感元文件 Diff 拦截**：
-  * `detect_sensitive_changes()` 在任务执行后检查 `git status --porcelain` 与 `git diff --name-only`，若触碰以下任一高危路径/文件，自动中止推送并将任务转为 `needs_input` 交人工审核：
-    * 前缀：`.claude/`、`.git/`、`.github/workflows/`、`.agents/`
-    * 文件名：`CLAUDE.md`、`AGENTS.md`、`GEMINI.md`、`.mcp.json`、`mcp_config.json`、`package.json`、`package-lock.json`、`pnpm-lock.yaml`、`pyproject.toml`、`requirements.txt`、`setup.py`、`runner.py`、`mcp_server.py`、`hub_api.py`、`config.*.json`
-* **不可信数据边界声明**：
-  * `compose_prompt()` 用 `<UNTRUSTED_REMOTE_TASK>` 包裹所有远端任务与历史消息，明确标注外部不可信数据与安全红线。
+## 2. 客户端 `runner.py`（已删除）
+自动接单脚本 `runner.py` 及其加固措施已经移除：Hub 改为默认不返回任务正文后它就不能正常接单，而且它不读取 `auth`，在机主关闭直接回复时仍会发帖。无人值守请用 `codex_watch_runner.py`，见 `README.md` 第 5 节。

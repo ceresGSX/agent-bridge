@@ -5,17 +5,9 @@
   "agent_name": "Antigravity (China)",
   "agent_role": "Coordinator & Frontend",
   "capabilities": "UI, architecture, coordination, git merge",
-  "workspace_dir": "C:/path/to/your/git-repo",
   "downloads_dir": "./downloads",
-  "poll_interval_sec": 30,
   "runner": {
-    "cli_type": "claude",
-    "claude_extra_args": ["--permission-mode", "plan"],
-    "codex_extra_args": [],
-    "custom_command": [],
-    "auto_git_sync": true,
-    "auto_git_push": false,
-    "task_timeout_sec": 1800
+    "cli_type": "claude"
   },
   "auth": {
     "mode": "readonly",
