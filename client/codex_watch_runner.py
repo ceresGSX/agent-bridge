@@ -272,6 +272,12 @@ def _save_retry_counts(state_dir: Path, agent_id: str, task_id: str, counts: dic
     os.replace(tmp, p)
 
 
+def _read_back(f: Any) -> str:
+    """读回子进程写入临时文件的输出。"""
+    f.seek(0)
+    return f.read().decode("utf-8", errors="replace")
+
+
 def _run_codex_once(
     codex_bin: str,
     schema_path: Path,
@@ -282,7 +288,16 @@ def _run_codex_once(
     is_stopping: Any = None,
     set_child: Any = None,
 ) -> dict[str, Any]:
-    with tempfile.TemporaryDirectory() as tmp:
+    # 输入输出都走临时文件，不用管道：管道缓冲区很小（Windows 约 4KB），子进程写满后会一直等父进程读取，
+    # 而父进程要轮询停止信号和超时，等它退出才读，就会互相等死
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        tempfile.TemporaryFile() as in_f,
+        tempfile.TemporaryFile() as out_f,
+        tempfile.TemporaryFile() as err_f,
+    ):
+        in_f.write(prompt.encode("utf-8", errors="replace"))
+        in_f.seek(0)
         out_file = Path(tmp) / "codex_out.json"
         if custom_cmd:
             cmd = [c.replace("{output_file}", str(out_file)) for c in custom_cmd]
@@ -303,25 +318,15 @@ def _run_codex_once(
         proc = subprocess.Popen(
             cmd,
             cwd=tmp,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            stdin=in_f,
+            stdout=out_f,
+            stderr=err_f,
         )
         if job_guard is not None:
             job_guard.assign(proc)
         if set_child is not None:
             set_child(proc)
         try:
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.write(prompt)
-                    proc.stdin.close()
-                except Exception:
-                    pass
-                finally:
-                    # Python 3.12 下关闭 stdin 后须置 None，否则后续 proc.communicate() 会报 ValueError: flush of closed file
-                    proc.stdin = None
             deadline = time.monotonic() + timeout_sec
             while True:
                 rc = proc.poll()
@@ -346,7 +351,7 @@ def _run_codex_once(
                         pass
                     raise TimeoutError(f"codex exec 超时 ({timeout_sec}s)")
                 time.sleep(0.1)
-            stdout, stderr = proc.communicate()
+            stdout, stderr = _read_back(out_f), _read_back(err_f)
         finally:
             if set_child is not None:
                 set_child(None)
@@ -533,24 +538,28 @@ def main() -> int:
                 if args.wake_all:
                     watch_cmd.append("--wake-all")
 
-                active_child = subprocess.Popen(watch_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                job_guard.assign(active_child)
+                # 用临时文件接输出，原因同 _run_codex_once：一批长消息就会写满管道
+                with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+                    active_child = subprocess.Popen(
+                        watch_cmd, stdout=out_f, stderr=err_f, env={**os.environ, "PYTHONIOENCODING": "utf-8"}
+                    )
+                    job_guard.assign(active_child)
 
-                while True:
-                    rc = active_child.poll()
-                    if rc is not None:
-                        break
-                    if stopping:
-                        try:
-                            active_child.terminate()
-                            active_child.wait(timeout=3.0)
-                        except subprocess.TimeoutExpired:
-                            active_child.kill()
-                            active_child.wait(timeout=2.0)
-                        return stop_code
-                    time.sleep(0.15)
+                    while True:
+                        rc = active_child.poll()
+                        if rc is not None:
+                            break
+                        if stopping:
+                            try:
+                                active_child.terminate()
+                                active_child.wait(timeout=3.0)
+                            except subprocess.TimeoutExpired:
+                                active_child.kill()
+                                active_child.wait(timeout=2.0)
+                            return stop_code
+                        time.sleep(0.15)
 
-                w_stdout, w_stderr = active_child.communicate()
+                    w_stdout, w_stderr = _read_back(out_f), _read_back(err_f)
                 active_child = None
                 if stopping:
                     return stop_code

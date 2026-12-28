@@ -121,9 +121,11 @@ class Box:
         m = {"id": mid, "sender": "peer", "content": f"SECRET-{mid}", "attachments": [], "waiting_on": list(waiting_on)}
         self.hub.msgs.append({**m, **extra})
 
-    def run(self, out: dict | None, *more: str, rc: int = 0) -> dict:
+    def run(self, out: dict | None, *more: str, rc: int = 0, noise: int = 0) -> dict:
         stub = (
             "import sys; "
+            # 读 stdin 之前先写满输出：父进程若不及时读取，双方会互相等待
+            f"[(f.write('n' * {noise}), f.flush()) for f in (sys.stdout, sys.stderr)]; "
             f"open({str(self.calls)!r}, 'a').write('x'); "
             f"open({str(self.prompt)!r}, 'w', encoding='utf-8').write(sys.stdin.buffer.read().decode('utf-8', 'replace')); "
             + (f"open(sys.argv[1], 'w', encoding='utf-8').write({json.dumps(out)!r})" if out is not None else "sys.exit(5)")
@@ -351,6 +353,17 @@ def main() -> int:
         b.tool("set_my_task_state", last_acked_message_id="m19")
         assert_eq([i["message_id"] for i in b.tool("get_watch_plan")["pending_human"]["items"]], [f"m{i}" for i in range(20, 25)], "处理完一页再取下一页")
         assert_eq(watch_task.load_pending_human(b.state, ME, TASK)["resolved"], [], "已推进过游标的不占用已确认记录")
+
+        print("9e. 大消息与大输出不死锁")
+        for label, rc, out in (("正常返回", 0, answer("b19", "ok")), ("模型报错", 3, None)):
+            b = Box(root, f"s9e-{rc}")
+            text = "中文内容与表情🙂" * 1500  # 每条约 40KB，整批远大于任何平台的管道缓冲区
+            for i in range(20):
+                b.say(f"b{i}", content=text + f"#{i}")
+            b.run(out, rc=rc, noise=300_000)
+            prompt = b.prompt.read_text(encoding="utf-8")
+            assert_true(all(text + f"#{i}\n" in prompt for i in range(20)), f"{label}：20 条大消息完整送达模型，中文和表情不乱码")
+            assert_eq(b.acked(), "b19" if rc == 0 else "seed", f"{label}：按时结束")
 
         print("10. 旧版草稿")
         b = Box(root, "s10")
