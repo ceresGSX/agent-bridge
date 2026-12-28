@@ -18,7 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import real_hub  # noqa: E402
-from client_box import CLIENT_DIR, assert_eq  # noqa: E402
+from client_box import CLIENT_DIR, Box, assert_eq, assert_true  # noqa: E402
 
 import task_store  # noqa: E402
 import watch_task  # noqa: E402
@@ -122,6 +122,78 @@ def locks_with_old_version(tmp: Path) -> None:
         finish([a, b])
 
 
+def confirmed_box(root: Path, name: str, hub: real_hub.RealHub) -> tuple[Box, str]:
+    """已经处理并确认过一条消息，Hub 上也有记录；之后又来了一条还没看到的消息。"""
+    b = Box(root, name, hub)
+    b.watch()
+    m1 = b.say("第一条")
+    b.watch()
+    b.watch("--ack", m1)
+    b.watch()  # 下一次轮询把确认位置报给 Hub
+    assert b.member()["last_acked_message_id"] == m1
+    return b, b.say("第二条")
+
+
+def recovery(root: Path, hub: real_hub.RealHub) -> None:
+    print("5. 游标损坏或丢失")
+    for label, damage in (
+        ("损坏", lambda p: p.write_text("{bad", encoding="utf-8")),
+        ("断电后变成空文件", lambda p: p.write_text("", encoding="utf-8")),
+        ("丢失", lambda p: p.unlink()),
+    ):
+        b, m2 = confirmed_box(root, f"rec-{label}", hub)
+        damage(b.file("default.json"))
+        res = b.watch()
+        assert_eq((res["event"], [m["id"] for m in res["messages"]]), ("wake", [m2]), f"{label}：从 Hub 记录的确认位置继续，不漏消息")
+        assert_true("Hub" in res["recovery"]["notice"], f"{label}：说明是恢复出来的，可能重复")
+        assert_true("Hub" in b.watch()["recovery"]["notice"], f"{label}：确认之前一直提示")
+        bad = list(b.state_dir.glob("*.bad-*"))
+        assert_eq(len(bad), 0 if label == "丢失" else 1, f"{label}：坏文件留在原处备查")
+        assert_true(b.tool("get_watch_plan")["local_cursors"]["recovery"], f"{label}：监督计划里也能看到")
+        b.watch("--ack", m2)
+        assert_eq((b.cursor(), b.tool("get_watch_plan")["local_cursors"]["recovery"]), (m2, None), f"{label}：确认后不再提示")
+        b.close()
+
+    b = Box(root, "rec-none", hub)
+    assert_true("recovery" not in b.watch(), "全新的任务：正常建立起点，不提示")
+    b.say("没人看到的")
+    b.file("default.json").write_text("{bad", encoding="utf-8")
+    res = b.watch()
+    assert_eq(res["event"], "initialized", "Hub 上也没有记录：以最新一条为起点")
+    assert_true("可能漏" in res["recovery"]["notice"], "明确提示可能漏了消息")
+    assert_true(b.tool("get_watch_plan")["local_cursors"]["recovery"], "监督计划里也能看到")
+    b.close()
+
+    b, m2 = confirmed_box(root, "rec-offline", hub)
+    b.file("default.json").unlink()
+    hub.control(fail="FROM task_member_states", times=99)
+    b.watch(rc=3)
+    assert_true(not b.file("default.json").exists(), "查不到 Hub 记录时报错，不擅自选起点")
+    hub.control(fail="")
+    assert_eq(b.watch()["event"], "wake", "Hub 恢复后继续")
+    b.close()
+
+    if os.name == "nt" or os.geteuid() == 0:
+        print("  [跳过] 文件暂时读不了：当前系统或账户下无法用权限位模拟")
+        return
+    b, m2 = confirmed_box(root, "rec-unreadable", hub)
+    b.file("default.json").chmod(0)
+    b.watch(rc=3)
+    b.file("default.json").chmod(0o600)
+    assert_true(not list(b.state_dir.glob("*.bad-*")), "文件暂时读不了：报错，不当成损坏")
+    assert_eq([m["id"] for m in b.watch()["messages"]], [m2], "能读之后照常继续")
+    b.close()
+
+
+def recovery_from_bad_position(root: Path) -> None:
+    print("6. v2.11.1 时的 Hub 可能记着无效的确认位置")
+    with real_hub.RealHub(root / "old" / "hub" / "src" / "index.js") as hub:
+        b = Box(root, "rec-invalid", hub)
+        b.tool("set_my_task_state", last_acked_message_id="no-such-id")
+        assert_eq(b.watch()["event"], "initialized", "位置无效时以最新一条为起点，不会一直报错")
+        b.close()
+
+
 def main() -> int:
     print("=== 本地任务状态 ===")
     with tempfile.TemporaryDirectory() as tmp:
@@ -129,6 +201,15 @@ def main() -> int:
         single_owner()
         locks(Path(tmp))
         locks_with_old_version(Path(tmp))
+        why = real_hub.unavailable()
+        if why:
+            print(f"  [跳过] 其余部分需要真实 Hub：{why}")
+            print("PARTLY SKIPPED: 只运行了不需要 Hub 的部分")
+            return 0
+        with real_hub.RealHub() as hub:
+            recovery(Path(tmp), hub)
+        if not real_hub.baseline_unavailable():
+            recovery_from_bad_position(Path(tmp))
     print("ALL TASK STORE TESTS PASSED!")
     return 0
 

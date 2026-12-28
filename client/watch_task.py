@@ -53,6 +53,7 @@ from task_store import (  # noqa: F401
     mentioned_names,
     pending_human_path,
     read_live_lock,
+    recover_cursor,
     release_task_lock,
     resolve_pending_human,
     save_state_atomic,
@@ -157,6 +158,11 @@ def _make_skipped_summary(msg: dict[str, Any], reason: str) -> dict[str, Any]:
     }
 
 
+def _recovery_note(state: dict[str, Any]) -> dict[str, Any]:
+    """监听位置是恢复出来的：在确认之前，每次唤醒都带上说明。"""
+    return {"recovery": state["recovery"]} if state.get("recovery") else {}
+
+
 def _evaluate_watch_item(
     hub: HubClient,
     state_path: Path,
@@ -183,6 +189,7 @@ def _evaluate_watch_item(
             "pending_count": len(state["pending_events"]),
             "messages": state["pending_events"],
             "skipped_summaries": state.get("skipped_buffer", []),
+            **_recovery_note(state),
         }
 
     suggested_poll = clamp(int(watch_item.get("poll_after_sec") or 30), min_poll, max_poll)
@@ -198,16 +205,19 @@ def _evaluate_watch_item(
             state["fetched_after_id"] = init_after_id
             state["acked_after_id"] = init_after_id
         else:
-            state["fetched_after_id"] = remote_last_id
-            state["acked_after_id"] = remote_last_id
-            save_state_atomic(state_path, state)
-            return False, suggested_poll, {
-                "event": "initialized",
-                "task_id": task_id,
-                "baseline_after_id": remote_last_id,
-                "coordination_rev": remote_rev,
-                "poll_after_sec": suggested_poll,
-            }
+            recover_cursor(hub, state_path, state, remote_last_id)
+            if state.get("recovery"):
+                print(f"[watch_task] {task_id}：{state['recovery']['notice']}", file=sys.stderr)
+            if state["fetched_after_id"] == remote_last_id:
+                save_state_atomic(state_path, state)
+                return False, suggested_poll, {
+                    "event": "initialized",
+                    "task_id": task_id,
+                    "baseline_after_id": remote_last_id,
+                    "coordination_rev": remote_rev,
+                    "poll_after_sec": suggested_poll,
+                    **_recovery_note(state),
+                }
 
     if not remote_last_id or remote_last_id == state.get("fetched_after_id"):
         if rev_changed:
@@ -268,8 +278,11 @@ def _evaluate_watch_item(
             "acked_after_id": state.get("acked_after_id", ""),
             "suggested_ack_id": state["fetched_after_id"],
             "messages": wake_msgs,
+            **_recovery_note(state),
         }
 
+    if not (state.get("recovery") or {}).get("may_have_missed"):
+        state.pop("recovery", None)  # 恢复后取到的消息都不需要处理，不必再提示
     state["acked_after_id"] = state["fetched_after_id"]
     save_state_atomic(state_path, state)
     return False, suggested_poll, {
@@ -306,6 +319,7 @@ def poll_once(
             "pending_count": len(state["pending_events"]),
             "messages": state["pending_events"],
             "skipped_summaries": state.get("skipped_buffer", []),
+            **_recovery_note(state),
         }
     hdrs = dict(watch_headers or {})
     # 仅上报显式确认过的 explicit_acked_after_id，避免整批自动跳过(waiting_on=[])误刷 Hub 的 last_processed_at

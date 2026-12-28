@@ -68,6 +68,49 @@ def lock_file_path(state_dir: Path, agent_id: str, task_id: str, sub: str = "def
     return _task_file(state_dir, agent_id, task_id, "lock")
 
 
+class StateCorrupt(ValueError):
+    """本地状态文件内容损坏。"""
+
+
+def _read_json(path: Path, kind: type) -> Any:
+    """文件不存在返回 None；内容损坏抛 StateCorrupt；暂时读不了（如 Windows 上正被替换）稍等再试，仍不行抛 OSError。"""
+    for attempt in range(20):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
+            continue
+        except ValueError as exc:
+            raise StateCorrupt(f"文件损坏：{path}（{exc}）") from exc
+        if not isinstance(data, kind):
+            raise StateCorrupt(f"文件格式错误：{path}")
+        return data
+
+
+def _write_json(path: Path, data: Any) -> None:
+    """先写临时文件并落盘，再替换：断电或强杀只会留下旧内容或新内容。"""
+    tmp = path.with_suffix(f".tmp.{uuid.uuid4().hex[:6]}")
+    try:
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write(json.dumps(data, ensure_ascii=False, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(20):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:  # Windows：目标正被另一个进程打开
+                if attempt == 19:
+                    raise
+                time.sleep(0.05)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def pending_human_path(state_dir: Path, agent_id: str, task_id: str) -> Path:
     return _task_file(state_dir, agent_id, task_id, "pending_human.json")
 
@@ -293,26 +336,7 @@ def _state_lock(task_dir: Path, task_id: str, timeout: float = 5.0) -> Iterator[
 # ---------------------------------------------------------------------------
 # 游标
 # ---------------------------------------------------------------------------
-def load_state(path: Path, agent_id: str, task_id: str) -> dict[str, Any]:
-    if path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                data.setdefault("agent_id", agent_id)
-                data.setdefault("task_id", task_id)
-                data.setdefault("acked_after_id", "")
-                data.setdefault("explicit_acked_after_id", "")
-                data.setdefault("fetched_after_id", "")
-                data.setdefault("last_coordination_rev", -1)
-                data.setdefault("last_poll_at", "")
-                data.setdefault("last_wake_at", "")
-                data.setdefault("last_acked_at", "")
-                data.setdefault("pending_events", [])
-                data.setdefault("skipped_buffer", [])
-                data.setdefault("seen_message_ids", [])
-                return data
-        except Exception:
-            pass
+def _empty_state(agent_id: str, task_id: str) -> dict[str, Any]:
     return {
         "agent_id": agent_id,
         "task_id": task_id,
@@ -329,15 +353,57 @@ def load_state(path: Path, agent_id: str, task_id: str) -> dict[str, Any]:
     }
 
 
+def load_state(path: Path, agent_id: str, task_id: str) -> dict[str, Any]:
+    """读取游标；没有文件返回空状态。文件损坏时改名留存，再返回空状态，由下一次轮询按 Hub 的记录恢复。"""
+    try:
+        data = _read_json(path, dict)
+    except StateCorrupt:
+        with _state_lock(path.parent, task_id):
+            try:
+                data = _read_json(path, dict)  # 可能已被另一个进程修好
+            except StateCorrupt:
+                stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                os.replace(path, path.with_name(f"{path.name}.bad-{stamp}"))
+                data = None
+    return {**_empty_state(agent_id, task_id), **(data or {})}
+
+
 def save_state_atomic(path: Path, state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if len(state.get("seen_message_ids", [])) > 500:
         state["seen_message_ids"] = state["seen_message_ids"][-500:]
     if len(state.get("skipped_buffer", [])) > 20:
         state["skipped_buffer"] = state["skipped_buffer"][-20:]
-    tmp = path.with_suffix(f".tmp.{uuid.uuid4().hex[:6]}")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    _write_json(path, state)
+
+
+def recover_cursor(hub: HubClient, path: Path, state: dict[str, Any], latest_id: str) -> None:
+    """
+    本机没有游标（新任务、文件丢失或损坏）时选一个起点，写进 state：优先用 Hub 记录的确认位置，宁可重复，不可漏；
+    Hub 也没有记录才用最新一条。查询失败就抛错，由下一轮再试，绝不擅自选最新一条。
+    """
+    task_id = state["task_id"]
+    members = hub.watch_task(task_id, include_members=True).get("member_states") or []
+    acked = str(next((m.get("last_acked_message_id") for m in members if m.get("agent_id") == hub.agent_id), "") or "")
+    if acked:
+        try:
+            hub.get_task(task_id, after_id=acked, limit=1, include_prompt=False)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            acked = ""  # 旧版 Hub 会接受不存在的 ID
+    start = acked or latest_id
+    state["fetched_after_id"] = state["acked_after_id"] = start
+    damaged = any(path.parent.glob(f"{path.name}.bad-*"))
+    if acked:
+        state["explicit_acked_after_id"] = acked
+        notice = "本机没有可用的监听位置，已从 Hub 记录的确认位置继续；其中可能有处理过的消息，回复前请先核对"
+    elif damaged:
+        notice = "本机监听位置损坏，Hub 上也没有确认记录，只能从最新一条开始；之前可能漏了消息，请用 get_task_detail 检查"
+    else:
+        return
+    if start != latest_id or not acked:
+        state["recovery"] = {"at": now_utc_iso(), "from_id": start, "may_have_missed": not acked, "notice": notice}
 
 
 def fetch_all_since_cursor(
@@ -430,6 +496,7 @@ def ack_state(
         state["pending_events"] = []
     if not state.get("pending_events"):
         state["skipped_buffer"] = []
+        state.pop("recovery", None)
     state["last_acked_at"] = now
     save_state_atomic(state_path, state)
     return {
@@ -453,11 +520,9 @@ LEGACY_DRAFT = "legacy_draft"
 def load_pending_human(state_dir: Path, agent_id: str, task_id: str) -> dict[str, Any]:
     """读取待办清单。文件损坏时抛错，不当作“没有待办”。"""
     p = pending_human_path(state_dir, agent_id, task_id)
-    data: dict[str, Any] = {}
-    if p.is_file():
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
-            raise ValueError(f"待办清单格式错误：{p}")
+    data = _read_json(p, dict) or {}
+    if not isinstance(data.get("items", []), list):
+        raise StateCorrupt(f"待办清单格式错误：{p}")
     data.setdefault("items", [])
     data.setdefault("resolved", [])  # 人工已确认、但 runner 还没推进游标的消息；推进成功才移除，不能按条数裁剪
     data.setdefault("hub", {})  # 上次向 Hub 上报的内容，用于补报和恢复
@@ -465,10 +530,7 @@ def load_pending_human(state_dir: Path, agent_id: str, task_id: str) -> dict[str
 
 
 def _save_pending_human(state_dir: Path, agent_id: str, task_id: str, data: dict[str, Any]) -> None:
-    p = pending_human_path(state_dir, agent_id, task_id)
-    tmp = p.with_suffix(f".tmp.{uuid.uuid4().hex[:6]}")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, p)
+    _write_json(pending_human_path(state_dir, agent_id, task_id), data)
 
 
 def add_pending_human(

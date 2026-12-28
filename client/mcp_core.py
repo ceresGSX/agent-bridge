@@ -573,6 +573,7 @@ def get_watch_plan(
             "last_poll_at": local_state.get("last_poll_at", ""),
             "last_wake_at": local_state.get("last_wake_at", ""),
             "last_acked_at": local_state.get("last_acked_at", ""),
+            "recovery": local_state.get("recovery"),
         },
         "auth_scheme": auth["scheme"],
         "auth_tier": auth["level"],
