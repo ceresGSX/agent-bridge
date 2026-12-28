@@ -419,6 +419,7 @@ def fetch_all_since_cursor(
     task_id: str,
     after_id: str,
     page_limit: int = 30,
+    *, require_complete: bool = False,
 ) -> tuple[list[dict[str, Any]], str]:
     all_msgs: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -439,6 +440,14 @@ def fetch_all_since_cursor(
     for _ in range(30):
         detail = hub.get_task(task_id, after_id=cursor, limit=page_limit, include_prompt=False)
         batch = detail.get("messages") or []
+        if require_complete:
+            if not isinstance(detail.get("messages"), list) or not isinstance(detail.get("has_more"), bool):
+                raise ValueError("补读分页结构无效")
+            ids = [m.get("id") if isinstance(m, dict) else None for m in batch]
+            if (not ids or any(not isinstance(i, str) or not i.strip() for i in ids)
+                    or len(set(ids)) != len(ids) or after_id in ids or seen_ids.intersection(ids)
+                    or detail.get("next_after_id") != ids[-1]):
+                raise ValueError("补读分页为空、重复或游标不符")
         for m in batch:
             mid = m.get("id", "")
             if mid and mid not in seen_ids:
@@ -450,6 +459,9 @@ def fetch_all_since_cursor(
             cursor = next_cursor
             break
         cursor = next_cursor
+    else:
+        if require_complete:
+            raise ValueError("补读超过分页上限，无法确认末条")
 
     return all_msgs, cursor
 
@@ -779,21 +791,13 @@ def save_pending_draft(state_dir: Path, agent_id: str, task_id: str, draft: dict
     return p
 
 
-def load_inflight(path: Path, batch_key: str, batch_ids: list[str]) -> dict[str, Any] | None:
-    """上次已生成、还没处理完的模型结果。不属于这一批或内容无效的直接清理。"""
-    saved = _read_runner_file(path, dict)
-    if saved is None:
-        return None
-    result = saved.get("result") if saved.get("batch_key") == batch_key else None
-    ack = str(result.get("ack_up_to") or "").strip() if isinstance(result, dict) else ""
-    if ack and (not batch_ids or ack in batch_ids):
-        return result
-    path.unlink(missing_ok=True)
-    return None
+def load_inflight(path: Path) -> dict[str, Any] | None:
+    # A damaged record might describe an already committed request. Never discard it.
+    return _read_json(path, dict)
 
 
-def save_inflight(path: Path, batch_key: str, result: dict[str, Any]) -> None:
-    _write_json(path, {"batch_key": batch_key, "result": result})
+def save_inflight(path: Path, record: dict[str, Any]) -> None:
+    _write_json(path, record)
 
 
 def load_retry_counts(state_dir: Path, agent_id: str, task_id: str) -> dict[str, int]:

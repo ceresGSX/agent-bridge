@@ -91,8 +91,8 @@ def upgrade_and_back(root: Path, name: str, old: Path, hub: real_hub.RealHub) ->
 # runner 源码里的位置：在这一行之前强杀
 CRASH_POINTS = (
     ("收到之后", '                msgs = wake_payload.get("messages") or []\n', 1),
-    ("生成之后", "                    task_store.save_inflight(", 2),
-    ("发帖之后", '                        if posted_msg.get("conflict"):', 1),
+    ("生成之后", "                    journal.prepare(result)", 2),
+    ("发帖之后", '            if response.get("conflict")', 1),
     ("登记之后", "                ack_res = _ack_explicit(\n", 1),
     ("确认之后", "                task_store.settle_acked_pending_human(state_dir, agent_id, args.task_id, [str(", 1),
 )
@@ -101,7 +101,8 @@ CRASH_POINTS = (
 def crash(b: Box, at: str) -> None:
     """改激活中的那一份 runner：运行到 at 之前立刻退出，不做任何清理。"""
     indent = at[: len(at) - len(at.lstrip())]
-    b.patch("codex_watch_runner.py", at, f"{indent}os._exit(9)\n{at}")
+    module = "reply_journal.py" if at == CRASH_POINTS[2][1] else "codex_watch_runner.py"
+    b.patch(module, at, f"{indent}import os as crash_os; crash_os._exit(9)\n{at}")
 
 
 def killed_midway(root: Path, hub: real_hub.RealHub) -> None:
@@ -120,7 +121,9 @@ def killed_midway(root: Path, hub: real_hub.RealHub) -> None:
             if b.cursor() != m1:
                 b.runner(answer(m1, "重新生成的回复"))
             b.runner(answer(m2, "回复二"))
-            assert_eq((b.cursor(), b.model_calls()), (m2, calls + 1), f"{mode}，{label}强杀：两条都处理了，没有多余的模型调用")
+            # m2 arrives before the first POST only at these two crash points.
+            reviews = int(unattended and label in ("收到之后", "生成之后"))
+            assert_eq((b.cursor(), b.model_calls()), (m2, calls + 1 + reviews), f"{mode}，{label}强杀：两条都处理了，没有多余的模型调用")
             first = "重新生成的回复" if calls == 2 or label == "收到之后" else "回复一"
             if unattended:
                 assert_eq((b.posts(), b.pending()), ([first, "回复二"], []), "每条只回复一次，没有多余待办")
@@ -146,6 +149,18 @@ def killed_while_confirming(root: Path, hub: real_hub.RealHub) -> None:
 
 
 def killed_then_switched(root: Path, old: Path, hub: real_hub.RealHub) -> None:
+    b = Box(root, "rollback-stale", hub)
+    b.watch()
+    mid = b.say("first")
+    crash(b, "                    context = journal.review_context(hub)")
+    b.runner(answer(mid, "stale"), meanwhile=b.tool_args("reply_task", message="sync", waiting_on=[]), rc=9)
+    assert_eq(b.read("inflight_reply.json")["phase"], "stale", "碰撞后、重评前强杀")
+    b.activate(old)
+    b.runner(None)
+    assert_eq((b.posts(), b.model_calls(), b.pending()), (["sync"], 1, [(mid, "needs_human")]),
+              "回退到旧版不会发出已作废的回复，交给人工处理")
+    b.close()
+
     posted = CRASH_POINTS[2][1]
     old_posted = '                needs_human = result.get("needs_human") is True\n'  # v2.11.1 没有冲突判断，发帖之后、登记之前是这一行
     for label, src, at, then in (("新版发帖后退回 v2.11.1", CLIENT_DIR, posted, old), ("v2.11.1 发帖后升级", old, old_posted, CLIENT_DIR)):

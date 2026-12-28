@@ -24,6 +24,7 @@ CORE_MODULES = (
     "auth_policy.py",
     "hub_api.py",
     "task_store.py",
+    "reply_journal.py",
     "watch_task.py",
     "mcp_core.py",
     "mcp_shell.py",
