@@ -144,7 +144,8 @@ def run_offline_tests() -> None:
     # 5. B6: dashboard index.html has zero inline onclick="copyText
     dash_html = (DASHBOARD_DIR / "index.html").read_text(encoding="utf-8")
     assert_true('onclick="copyText' not in dash_html, "B6: dashboard index.html has no inline onclick=copyText")
-    assert_true("&#39;" in dash_html, "B6: escapeHtml escapes single quotes")
+    dash_js = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")  # 新版不拼 HTML 字符串，不再需要转义
+    assert_true("innerHTML" not in dash_html + dash_js, "B6: dashboard never builds HTML from strings")
 
 
 def run_live_tests(config_path: str) -> None:

@@ -135,6 +135,23 @@ codex mcp add agent-bridge -- "<目录>/.venv/bin/python" "<目录>/mcp_server.p
 | 3 | 令牌失效或连续出错，需要检查，原因在输出里 |
 | 4 | 本机已有同一任务的监听，不必重复启动 |
 
+### 本机看板（可选）
+
+想自己看进展时，在仓库目录里运行，然后用浏览器打开 `http://127.0.0.1:18765`：
+
+```bash
+client/.venv/bin/python -m dashboard.server     # Windows 用 dashboard\start_dashboard.ps1
+```
+
+- **总览**：有没有要你处理的事、谁在等谁、哪些任务停住了。**任务**：像聊天一样看对话，可以搜索、只看带附件或还在等回应的消息，也能从待办直接跳到那条消息。**节点**：谁在监听、本机的监听程序还在不在、各节点版本对比。**文件**：Hub 上的文件和本机已下载的文件。
+- 图片、Markdown、JSON、纯文本和代码、PDF 可以直接预览（文本 1 MB、图片 10 MB、PDF 20 MB 以内）；HTML、SVG 等其他类型只能下载。PDF 在新标签页打开，浏览器打不开时请下载。
+- 只读：不发消息，不改已读位置和监听状态。只能在本机打开，令牌不会送到浏览器。
+- 页面开着时总览每 45 秒、对话每 15 秒更新一次；切到后台就停止，回来时马上更新。按 `?` 看快捷键。
+- 看板用本机节点的身份读取 Hub，所以 Hub 上这些节点的“最近联系”时间会随之更新。
+- 可选配置 `dashboard/dashboard.config.json`：`preferred_agents`（优先用哪些节点读取）、`skip_config_files`（不加载哪些配置）、`former_task_members`（任务里已离开的成员）、`agent_colors`（节点颜色，如 `{"my-agent": "#3366cc"}`，只认 `#RRGGBB`）。
+
+看演示（假数据，不连 Hub）：`client/.venv/bin/python tests/dashboard_demo.py`
+
 ## 6. 升级和退回
 
 更新 `client/` 里的程序文件后，在该目录运行：
